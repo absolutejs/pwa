@@ -6,6 +6,20 @@
 			"changes": [
 				{
 					"kind": "fixed",
+					"summary": "Retry transient release checks once with bounded deadlines and expose correlated failure and recovery diagnostics.",
+					"symbols": [
+						"AppUpdateCheckOptions",
+						"startAppUpdateChecks"
+					]
+				}
+			],
+			"date": "2026-12-05",
+			"version": "0.17.2"
+		},
+		{
+			"changes": [
+				{
+					"kind": "fixed",
 					"summary": "Preserve the intended recovery route when a handled module import failure also reaches the global rejection listener.",
 					"symbols": [
 						"reportAssetLoadFailure",

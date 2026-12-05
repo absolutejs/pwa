@@ -199,7 +199,10 @@ export const registerServiceWorker = async (
   if (options.deferUntilLoad !== false) await waitForDocumentLoad();
 
   const maxAttempts = Math.max(1, Math.trunc(options.maxAttempts ?? 3));
-  const retryDelayMs = Math.max(0, options.retryDelayMs ?? 1000);
+  const retryDelayMs = Math.max(
+    0,
+    Number.isFinite(options.retryDelayMs) ? options.retryDelayMs! : 1000,
+  );
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     let registration: ServiceWorkerRegistration;
     try {
@@ -1183,6 +1186,31 @@ export const applyUpdate = (
   return applyingUpdate;
 };
 
+export type ReleaseCheckAttempt = {
+  startedAt: number;
+  durationMs: number;
+  outcome: "success" | "transport" | "timeout" | "http" | "invalid-response";
+  status?: number;
+  traceId?: string;
+  errorName?: string;
+};
+export type ReleaseCheckDiagnostic = {
+  checkId: string;
+  previousFailedCheckId?: string;
+  endpoint: string;
+  trigger:
+    | "initial"
+    | "interval"
+    | "focus"
+    | "online"
+    | "visible"
+    | "asset-recovery";
+  outcome: "failed" | "recovered" | "exhausted";
+  attempts: ReleaseCheckAttempt[];
+  online: boolean;
+  visibility: string;
+};
+
 export type AppUpdateCheckOptions = {
   /** Release embedded in this page. Omit to check only service workers. */
   currentRelease?: string;
@@ -1190,6 +1218,12 @@ export type AppUpdateCheckOptions = {
   endpoint?: string;
   /** Visible-tab polling interval; default 60000ms, minimum 1000ms. */
   intervalMs?: number;
+  /** One bounded retry for transient failures, default 1000ms (250–10000ms). */
+  retryDelayMs?: number;
+  /** Per-attempt deadline, default 10000ms (250–30000ms). */
+  timeoutMs?: number;
+  /** Failure/recovery diagnostics only; normal successful polling stays quiet. */
+  onReleaseCheck?: (diagnostic: ReleaseCheckDiagnostic) => void;
 };
 
 /** Keep open tabs informed without reloading them. Check immediately, every
@@ -1237,32 +1271,188 @@ export const startAppUpdateChecks = (
     pageRelease = options.currentRelease;
     probeRelease = () => fetchRelease();
   }
-  const checkRelease = async () => {
+  let retryTimer: number | undefined;
+  let previousFailedCheckId: string | undefined;
+  const timeoutMs = Math.min(
+    30000,
+    Math.max(
+      250,
+      Number.isFinite(options.timeoutMs) ? options.timeoutMs! : 10000,
+    ),
+  );
+  const retryDelayMs = Math.min(
+    10000,
+    Math.max(
+      250,
+      Number.isFinite(options.retryDelayMs) ? options.retryDelayMs! : 1000,
+    ),
+  );
+  const checkRelease = async (trigger: ReleaseCheckDiagnostic["trigger"]) => {
     if (!endpoint || checking || reported || stopped) return;
-    checking = true;
-    controller = new AbortController();
-    const timeout = window.setTimeout(() => controller?.abort(), 10000);
-    try {
-      const release = await fetchRelease(controller.signal);
-      if (!release || release === options.currentRelease || stopped) return;
-      reported = true;
-      announceUpdateAvailable({
-        source: "release-probe",
-        currentRelease: options.currentRelease,
-        newestRelease: release,
-      });
-    } catch {
-      /* Retry on the next tick or reconnect. */
-    } finally {
-      window.clearTimeout(timeout);
-      controller = undefined;
-      checking = false;
+    if (retryTimer !== undefined) {
+      window.clearTimeout(retryTimer);
+      retryTimer = undefined;
     }
+    checking = true;
+    const checkId =
+      globalThis.crypto?.randomUUID?.() ??
+      `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    const priorFailedCheckId = previousFailedCheckId;
+    const attempts: ReleaseCheckAttempt[] = [];
+    const report = (outcome: ReleaseCheckDiagnostic["outcome"]) => {
+      if (stopped) return;
+      try {
+        options.onReleaseCheck?.({
+          checkId,
+          ...(priorFailedCheckId
+            ? { previousFailedCheckId: priorFailedCheckId }
+            : {}),
+          endpoint: endpoint!.pathname,
+          trigger,
+          outcome,
+          attempts: attempts.map((attempt) => ({ ...attempt })),
+          online: navigator.onLine !== false,
+          visibility: document.visibilityState,
+        });
+      } catch {
+        /* Diagnostic consumers cannot break update recovery. */
+      }
+    };
+    const attempt = async (number: number): Promise<void> => {
+      if (stopped) {
+        checking = false;
+        return;
+      }
+      const startedAt = Date.now();
+      const activeController = new AbortController();
+      controller = activeController;
+      let timedOut = false;
+      let status: number | undefined;
+      let traceId: string | undefined;
+      let outcome: ReleaseCheckAttempt["outcome"] = "transport";
+      let timer: number | undefined;
+      let release: string | undefined;
+      let errorName: string | undefined;
+      let onAbort: (() => void) | undefined;
+      try {
+        const result = await Promise.race([
+          (async () => {
+            const response = await window.fetch(endpoint!.href, {
+              cache: "no-store",
+              credentials: "same-origin",
+              signal: activeController.signal,
+            });
+            status = response.status;
+            const trace = response.headers.get("x-absolute-trace-id");
+            if (trace && /^[a-f0-9]{32}$/i.test(trace)) traceId = trace;
+            if (!response.ok) {
+              outcome = "http";
+              return undefined;
+            }
+            outcome = "invalid-response";
+            const body: unknown = await response.json();
+            const candidate =
+              body && typeof body === "object"
+                ? "commit" in body && typeof body.commit === "string"
+                  ? body.commit
+                  : "release" in body && typeof body.release === "string"
+                    ? body.release
+                    : undefined
+                : undefined;
+            if (!candidate?.trim()) return undefined;
+            outcome = "success";
+            return candidate;
+          })(),
+          new Promise<never>((_resolve, reject) => {
+            onAbort = () =>
+              reject(new DOMException("Release check aborted", "AbortError"));
+            activeController.signal.addEventListener("abort", onAbort, {
+              once: true,
+            });
+            timer = window.setTimeout(() => {
+              timedOut = true;
+              activeController.abort();
+              reject(new Error("Release check timed out"));
+            }, timeoutMs);
+          }),
+        ]);
+        release = result;
+      } catch (error) {
+        errorName = error instanceof Error ? error.name : "UnknownError";
+      } finally {
+        if (timer !== undefined) window.clearTimeout(timer);
+        if (onAbort)
+          activeController.signal.removeEventListener("abort", onAbort);
+        if (controller === activeController) controller = undefined;
+      }
+      if (stopped) {
+        checking = false;
+        return;
+      }
+      if (timedOut) outcome = "timeout";
+      attempts.push({
+        startedAt,
+        durationMs: Date.now() - startedAt,
+        outcome,
+        ...(status === undefined ? {} : { status }),
+        ...(traceId ? { traceId } : {}),
+        ...(errorName ? { errorName } : {}),
+      });
+      if (release) {
+        if (attempts.length > 1 || previousFailedCheckId) report("recovered");
+        previousFailedCheckId = undefined;
+        checking = false;
+        if (release !== options.currentRelease) {
+          reported = true;
+          announceUpdateAvailable({
+            source: "release-probe",
+            currentRelease: options.currentRelease,
+            newestRelease: release,
+          });
+        }
+        return;
+      }
+      report("failed");
+      const transient =
+        outcome === "transport" ||
+        outcome === "timeout" ||
+        (outcome === "http" && (status === 429 || (status ?? 0) >= 500));
+      if (
+        number === 1 &&
+        transient &&
+        document.visibilityState === "visible" &&
+        navigator.onLine !== false
+      ) {
+        checking = false;
+        previousFailedCheckId = checkId;
+        retryTimer = window.setTimeout(() => {
+          retryTimer = undefined;
+          checking = true;
+          if (
+            document.visibilityState !== "visible" ||
+            navigator.onLine === false
+          ) {
+            report("exhausted");
+            previousFailedCheckId = checkId;
+            checking = false;
+            return;
+          }
+          void attempt(2);
+        }, retryDelayMs);
+        return;
+      }
+      report("exhausted");
+      previousFailedCheckId = checkId;
+      checking = false;
+    };
+    await attempt(1);
   };
   let checkingWorker = false;
-  const check = () => {
+  const check = (
+    trigger: ReleaseCheckDiagnostic["trigger"] = "asset-recovery",
+  ) => {
     if (stopped) return;
-    void checkRelease();
+    void checkRelease(trigger);
     if (!checkingWorker) {
       checkingWorker = true;
       void checkForUpdate()
@@ -1273,8 +1463,17 @@ export const startAppUpdateChecks = (
     }
   };
   const stopAssetRecovery = installAssetLoadRecovery(check);
-  const whenVisible = () => {
-    if (document.visibilityState === "visible") check();
+  const whenVisible = (event?: Event) => {
+    if (document.visibilityState === "visible")
+      check(
+        event?.type === "focus"
+          ? "focus"
+          : event?.type === "online"
+            ? "online"
+            : event?.type === "visibilitychange"
+              ? "visible"
+              : "interval",
+      );
   };
   const interval = window.setInterval(
     whenVisible,
@@ -1283,9 +1482,10 @@ export const startAppUpdateChecks = (
   window.addEventListener("focus", whenVisible);
   window.addEventListener("online", whenVisible);
   document.addEventListener("visibilitychange", whenVisible);
-  check();
+  check("initial");
   return () => {
     stopped = true;
+    if (retryTimer !== undefined) window.clearTimeout(retryTimer);
     stopAssetRecovery();
     if (probeRelease !== undefined && pageRelease === options.currentRelease) {
       pageRelease = undefined;
