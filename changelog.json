@@ -5,6 +5,21 @@
 		{
 			"changes": [
 				{
+					"kind": "changed",
+					"summary": "Report release-check cancellation, supersession and deferral with lifecycle causes, and resume safely after back-forward cache restoration.",
+					"symbols": [
+						"startAppUpdateChecks",
+						"ReleaseCheckDiagnostic",
+						"ReleaseCheckAttempt"
+					]
+				}
+			],
+			"date": "2026-12-07",
+			"version": "0.18.0"
+		},
+		{
+			"changes": [
+				{
 					"kind": "fixed",
 					"summary": "Retry transient release checks once with bounded deadlines and expose correlated failure and recovery diagnostics.",
 					"symbols": [

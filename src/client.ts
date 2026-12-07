@@ -1189,7 +1189,13 @@ export const applyUpdate = (
 export type ReleaseCheckAttempt = {
   startedAt: number;
   durationMs: number;
-  outcome: "success" | "transport" | "timeout" | "http" | "invalid-response";
+  outcome:
+    | "success"
+    | "transport"
+    | "timeout"
+    | "http"
+    | "invalid-response"
+    | "cancelled";
   status?: number;
   traceId?: string;
   errorName?: string;
@@ -1204,8 +1210,19 @@ export type ReleaseCheckDiagnostic = {
     | "focus"
     | "online"
     | "visible"
-    | "asset-recovery";
-  outcome: "failed" | "recovered" | "exhausted";
+    | "asset-recovery"
+    | "pageshow";
+  outcome:
+    | "failed"
+    | "recovered"
+    | "exhausted"
+    | "cancelled"
+    | "superseded"
+    | "deferred";
+  at: number;
+  phase: "in-flight" | "awaiting-retry" | "settled";
+  reason?: "cleanup" | "pagehide" | "hidden" | "offline" | "new-check";
+  persisted?: boolean;
   attempts: ReleaseCheckAttempt[];
   online: boolean;
   visibility: string;
@@ -1248,6 +1265,7 @@ export const startAppUpdateChecks = (
     }
   }
   let stopped = false;
+  let pageSuspended = false;
   let checking = false;
   let reported = false;
   let controller: AbortController | undefined;
@@ -1287,20 +1305,29 @@ export const startAppUpdateChecks = (
       Number.isFinite(options.retryDelayMs) ? options.retryDelayMs! : 1000,
     ),
   );
+  type Interrupt = (
+    outcome: "cancelled" | "superseded" | "deferred",
+    reason: NonNullable<ReleaseCheckDiagnostic["reason"]>,
+    persisted?: boolean,
+  ) => void;
+  let interrupt: Interrupt | undefined;
   const checkRelease = async (trigger: ReleaseCheckDiagnostic["trigger"]) => {
-    if (!endpoint || checking || reported || stopped) return;
-    if (retryTimer !== undefined) {
-      window.clearTimeout(retryTimer);
-      retryTimer = undefined;
-    }
+    if (!endpoint || checking || reported || stopped || pageSuspended) return;
+    interrupt?.("superseded", "new-check");
     checking = true;
     const checkId =
       globalThis.crypto?.randomUUID?.() ??
       `${Date.now()}-${Math.random().toString(16).slice(2)}`;
     const priorFailedCheckId = previousFailedCheckId;
     const attempts: ReleaseCheckAttempt[] = [];
-    const report = (outcome: ReleaseCheckDiagnostic["outcome"]) => {
-      if (stopped) return;
+    let terminal = false;
+    let phase: ReleaseCheckDiagnostic["phase"] = "in-flight";
+    let pendingAttempt: ReleaseCheckAttempt | undefined;
+    const report = (
+      outcome: ReleaseCheckDiagnostic["outcome"],
+      reason?: ReleaseCheckDiagnostic["reason"],
+      persisted?: boolean,
+    ) => {
       try {
         options.onReleaseCheck?.({
           checkId,
@@ -1310,6 +1337,10 @@ export const startAppUpdateChecks = (
           endpoint: endpoint!.pathname,
           trigger,
           outcome,
+          phase,
+          at: Date.now(),
+          ...(reason ? { reason } : {}),
+          ...(persisted === undefined ? {} : { persisted }),
           attempts: attempts.map((attempt) => ({ ...attempt })),
           online: navigator.onLine !== false,
           visibility: document.visibilityState,
@@ -1318,39 +1349,67 @@ export const startAppUpdateChecks = (
         /* Diagnostic consumers cannot break update recovery. */
       }
     };
-    const attempt = async (number: number): Promise<void> => {
-      if (stopped) {
-        checking = false;
-        return;
+    const finish = () => {
+      terminal = true;
+      interrupt = undefined;
+      checking = false;
+      if (retryTimer !== undefined) window.clearTimeout(retryTimer);
+      retryTimer = undefined;
+    };
+    interrupt = (outcome, reason, persisted) => {
+      if (terminal) return;
+      if (pendingAttempt) {
+        attempts.push({
+          ...pendingAttempt,
+          durationMs: Math.max(0, Date.now() - pendingAttempt.startedAt),
+          outcome: "cancelled",
+        });
+        pendingAttempt = undefined;
       }
+      const activeController = controller;
+      controller = undefined;
+      finish();
+      previousFailedCheckId = checkId;
+      // Report synchronously before pagehide delivery/cleanup, including a queued
+      // retry that has no active fetch. Abort completion must not emit again.
+      report(outcome, reason, persisted);
+      activeController?.abort();
+    };
+    const attempt = async (number: number): Promise<void> => {
+      if (terminal || stopped || pageSuspended) return;
+      phase = "in-flight";
       const startedAt = Date.now();
       const activeController = new AbortController();
       controller = activeController;
+      const current: ReleaseCheckAttempt = {
+        startedAt,
+        durationMs: 0,
+        outcome: "transport",
+      };
+      pendingAttempt = current;
       let timedOut = false;
-      let status: number | undefined;
-      let traceId: string | undefined;
-      let outcome: ReleaseCheckAttempt["outcome"] = "transport";
       let timer: number | undefined;
       let release: string | undefined;
-      let errorName: string | undefined;
       let onAbort: (() => void) | undefined;
       try {
-        const result = await Promise.race([
+        release = await Promise.race([
           (async () => {
             const response = await window.fetch(endpoint!.href, {
               cache: "no-store",
               credentials: "same-origin",
               signal: activeController.signal,
             });
-            status = response.status;
+            if (terminal || activeController.signal.aborted) return undefined;
+            current.status = response.status;
             const trace = response.headers.get("x-absolute-trace-id");
-            if (trace && /^[a-f0-9]{32}$/i.test(trace)) traceId = trace;
+            if (trace && /^[a-f0-9]{32}$/i.test(trace)) current.traceId = trace;
             if (!response.ok) {
-              outcome = "http";
+              current.outcome = "http";
               return undefined;
             }
-            outcome = "invalid-response";
+            current.outcome = "invalid-response";
             const body: unknown = await response.json();
+            if (terminal || activeController.signal.aborted) return undefined;
             const candidate =
               body && typeof body === "object"
                 ? "commit" in body && typeof body.commit === "string"
@@ -1360,7 +1419,7 @@ export const startAppUpdateChecks = (
                     : undefined
                 : undefined;
             if (!candidate?.trim()) return undefined;
-            outcome = "success";
+            current.outcome = "success";
             return candidate;
           })(),
           new Promise<never>((_resolve, reject) => {
@@ -1376,32 +1435,28 @@ export const startAppUpdateChecks = (
             }, timeoutMs);
           }),
         ]);
-        release = result;
       } catch (error) {
-        errorName = error instanceof Error ? error.name : "UnknownError";
+        current.errorName =
+          error instanceof Error ? error.name : "UnknownError";
       } finally {
         if (timer !== undefined) window.clearTimeout(timer);
         if (onAbort)
           activeController.signal.removeEventListener("abort", onAbort);
         if (controller === activeController) controller = undefined;
       }
-      if (stopped) {
-        checking = false;
-        return;
-      }
-      if (timedOut) outcome = "timeout";
-      attempts.push({
-        startedAt,
-        durationMs: Date.now() - startedAt,
-        outcome,
-        ...(status === undefined ? {} : { status }),
-        ...(traceId ? { traceId } : {}),
-        ...(errorName ? { errorName } : {}),
-      });
+      if (terminal || stopped || pageSuspended) return;
+      pendingAttempt = undefined;
+      if (timedOut) current.outcome = "timeout";
+      current.durationMs = Math.max(0, Date.now() - startedAt);
+      attempts.push({ ...current });
       if (release) {
-        if (attempts.length > 1 || previousFailedCheckId) report("recovered");
+        phase = "settled";
+        finish();
+        const recovered =
+          attempts.length > 1 || previousFailedCheckId !== undefined;
         previousFailedCheckId = undefined;
-        checking = false;
+        if (recovered) report("recovered");
+        if (stopped || pageSuspended) return;
         if (release !== options.currentRelease) {
           reported = true;
           announceUpdateAvailable({
@@ -1412,38 +1467,47 @@ export const startAppUpdateChecks = (
         }
         return;
       }
-      report("failed");
       const transient =
-        outcome === "transport" ||
-        outcome === "timeout" ||
-        (outcome === "http" && (status === 429 || (status ?? 0) >= 500));
-      if (
-        number === 1 &&
-        transient &&
-        document.visibilityState === "visible" &&
-        navigator.onLine !== false
-      ) {
+        current.outcome === "transport" ||
+        current.outcome === "timeout" ||
+        (current.outcome === "http" &&
+          (current.status === 429 || (current.status ?? 0) >= 500));
+      phase = number === 1 && transient ? "awaiting-retry" : "settled";
+      previousFailedCheckId = checkId;
+      report("failed");
+      if (terminal || stopped || pageSuspended) return;
+      if (number === 1 && transient) {
+        if (
+          document.visibilityState !== "visible" ||
+          navigator.onLine === false
+        ) {
+          interrupt?.(
+            "deferred",
+            navigator.onLine === false ? "offline" : "hidden",
+          );
+          return;
+        }
         checking = false;
-        previousFailedCheckId = checkId;
         retryTimer = window.setTimeout(() => {
           retryTimer = undefined;
-          checking = true;
+          if (terminal || stopped || pageSuspended) return;
           if (
             document.visibilityState !== "visible" ||
             navigator.onLine === false
           ) {
-            report("exhausted");
-            previousFailedCheckId = checkId;
-            checking = false;
+            interrupt?.(
+              "deferred",
+              navigator.onLine === false ? "offline" : "hidden",
+            );
             return;
           }
+          checking = true;
           void attempt(2);
         }, retryDelayMs);
         return;
       }
+      finish();
       report("exhausted");
-      previousFailedCheckId = checkId;
-      checking = false;
     };
     await attempt(1);
   };
@@ -1451,7 +1515,7 @@ export const startAppUpdateChecks = (
   const check = (
     trigger: ReleaseCheckDiagnostic["trigger"] = "asset-recovery",
   ) => {
-    if (stopped) return;
+    if (stopped || pageSuspended) return;
     void checkRelease(trigger);
     if (!checkingWorker) {
       checkingWorker = true;
@@ -1475,6 +1539,29 @@ export const startAppUpdateChecks = (
               : "interval",
       );
   };
+  const onPageHide = (event: PageTransitionEvent) => {
+    pageSuspended = true;
+    interrupt?.("cancelled", "pagehide", event.persisted);
+  };
+  const onPageShow = () => {
+    if (!pageSuspended || stopped) return;
+    pageSuspended = false;
+    if (document.visibilityState === "visible") check("pageshow");
+  };
+  const onUnavailable = () => {
+    if (
+      retryTimer !== undefined &&
+      (document.visibilityState !== "visible" || navigator.onLine === false)
+    )
+      interrupt?.(
+        "deferred",
+        navigator.onLine === false ? "offline" : "hidden",
+      );
+  };
+  window.addEventListener("pagehide", onPageHide);
+  window.addEventListener("pageshow", onPageShow);
+  window.addEventListener("offline", onUnavailable);
+  document.addEventListener("visibilitychange", onUnavailable);
   const interval = window.setInterval(
     whenVisible,
     Math.max(1000, options.intervalMs ?? 60000),
@@ -1484,7 +1571,13 @@ export const startAppUpdateChecks = (
   document.addEventListener("visibilitychange", whenVisible);
   check("initial");
   return () => {
+    if (stopped) return;
     stopped = true;
+    interrupt?.("cancelled", "cleanup");
+    window.removeEventListener("pagehide", onPageHide);
+    window.removeEventListener("pageshow", onPageShow);
+    window.removeEventListener("offline", onUnavailable);
+    document.removeEventListener("visibilitychange", onUnavailable);
     if (retryTimer !== undefined) window.clearTimeout(retryTimer);
     stopAssetRecovery();
     if (probeRelease !== undefined && pageRelease === options.currentRelease) {

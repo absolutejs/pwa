@@ -341,3 +341,17 @@ The page reloads at its current URL. Keep an Update now banner for the busy case
 `startAppUpdateChecks()` also monitors same-origin script, stylesheet, and module-preload failures. It never reloads automatically. Subscribe to `onAssetLoadFailure` alongside `onUpdateAvailable` to show one retry/update action. A failure captured before the UI subscribes is replayed to that subscriber. The original error remains available to error tracking.
 
 Feed handled router errors into `reportAssetLoadFailure(error, destination)`. It returns `false` for unrelated errors or external destinations. After a successful navigation, call `clearAssetLoadFailure()`. On the user's explicit retry, call `applyUpdate({ targetUrl: failure?.targetUrl })`: this activates a waiting worker if necessary and replaces the failed destination once. Offline or failed activation attempts remain retryable; no timer reloads the page without that explicit action.
+
+Release-check diagnostics distinguish `failed` attempts from final `exhausted`,
+`recovered`, `cancelled`, `superseded`, and `deferred` outcomes. Each diagnostic
+includes a check ID, event time, phase, and bounded attempt details; subsequent
+checks link through `previousFailedCheckId`. A cancelled attempt is intentional
+lifecycle interruption, not proof of a network outage or successful recovery.
+`reason` identifies cleanup, pagehide, hidden/offline retry deferral, or replacement
+by a new check. Pagehide reports synchronously and pauses polling; pageshow resumes
+it, including restored back/forward-cache pages. Stopping removes all listeners.
+
+Consumers upgrading to 0.18 should accept these additional outcomes and the
+`pageshow` trigger. Flush lifecycle diagnostics with an unload-safe transport;
+delivery when the browser process is killed remains best-effort. No diagnostics
+are persisted by this package, and ordinary successful polls stay quiet.
