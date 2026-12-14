@@ -1,5 +1,7 @@
 import { installAssetLoadRecovery } from "./assetRecovery";
 export {
+  loadAssetWithRecovery,
+  type AssetImportDiagnostic,
   reportAssetLoadFailure,
   onAssetLoadFailure,
   clearAssetLoadFailure,

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import {
+  loadAssetWithRecovery,
   clearAssetLoadFailure,
   installAssetLoadRecovery,
   onAssetLoadFailure,
@@ -174,4 +175,73 @@ test("global import rejection cannot erase a router's known recovery destination
   expect(failures.at(-1)?.targetUrl).toBeUndefined();
   stop();
   off();
+});
+
+const failedImport = async () => {
+  throw new TypeError(
+    "Failed to fetch dynamically imported module: https://app.test/build/chunk-a.js?secret=hidden",
+  );
+};
+test("another entry recovers a chunk without losing a pending navigation or leaking a URL", async () => {
+  reportAssetLoadFailure("Loading chunk previous failed", "/draft");
+  const log: unknown[] = [];
+  const loaded = await loadAssetWithRecovery(failedImport, {
+    retry: async () => "ready",
+    onResult(result) {
+      log.push(result);
+      throw Error("broken logging");
+    },
+  });
+  expect(loaded).toBe("ready");
+  expect(log).toMatchObject([
+    { initial: { file: "chunk-a.js" }, attempts: 2, outcome: "recovered" },
+  ]);
+  expect(JSON.stringify(log)).not.toContain("secret");
+  const seen: AssetLoadFailure[] = [];
+  const stop = onAssetLoadFailure((value) => {
+    if (value) seen.push(value);
+  });
+  stop();
+  expect(seen[0]?.targetUrl).toBe("https://app.test/draft");
+});
+test("a failed second entry offers one explicit action and never retries application errors", async () => {
+  let retries = 0;
+  const seen: AssetLoadFailure[] = [];
+  const stop = onAssetLoadFailure((value) => {
+    if (value) seen.push(value);
+  });
+  const retry = () => {
+    retries++;
+    return failedImport();
+  };
+  await expect(loadAssetWithRecovery(failedImport, { retry })).rejects.toThrow(
+    "Failed to fetch",
+  );
+  await expect(
+    loadAssetWithRecovery(
+      async () => {
+        throw Error("component bug");
+      },
+      { retry },
+    ),
+  ).rejects.toThrow("component bug");
+  stop();
+  expect(retries).toBe(1);
+  expect(seen).toHaveLength(1);
+});
+test("offline and server imports never attempt a second entry", async () => {
+  Object.defineProperty(navigator, "onLine", { value: false });
+  const results: unknown[] = [];
+  const options = {
+    retry: async () => "unexpected",
+    onResult: (result: unknown) => results.push(result),
+  };
+  await expect(loadAssetWithRecovery(failedImport, options)).rejects.toThrow(
+    "Failed to fetch",
+  );
+  Reflect.deleteProperty(globalThis, "window");
+  await expect(loadAssetWithRecovery(failedImport, options)).rejects.toThrow(
+    "Failed to fetch",
+  );
+  expect(results).toMatchObject([{ outcome: "offline", attempts: 1 }]);
 });

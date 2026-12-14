@@ -119,3 +119,106 @@ export const installAssetLoadRecovery = (
     window.removeEventListener("unhandledrejection", onRejection);
   };
 };
+
+export type AssetImportDiagnostic = {
+  outcome: "recovered" | "failed" | "offline";
+  attempts: 1 | 2;
+  online: boolean;
+  elapsedMs: number;
+  initial: AssetImportTiming;
+  retry?: AssetImportTiming;
+};
+
+type AssetImportTiming = {
+  file?: string;
+  status?: number;
+  durationMs?: number;
+};
+
+const isImportFailure = (error: unknown) =>
+  importFailure.test(
+    error instanceof Error
+      ? error.message
+      : typeof error === "string"
+        ? error
+        : "",
+  );
+
+// Browsers may omit timing data or hide the response status. Never infer an
+// HTTP status from an exception or expose URL parameters to diagnostics.
+const importTiming = (error: unknown): AssetImportTiming => {
+  const timing: AssetImportTiming = {};
+  try {
+    const message = error instanceof Error ? error.message : String(error);
+    const url = message.match(/https?:\/\/[^\s"'<>]+/i)?.[0];
+    const href = url && sameOrigin(url);
+    if (!href) return timing;
+    const name = new URL(href).pathname.split("/").pop();
+    if (name && /^[\w.-]{1,128}\.m?js$/i.test(name)) timing.file = name;
+    const resource = performance.getEntriesByName(href, "resource").at(-1);
+    if (resource) {
+      timing.durationMs = Math.round(resource.duration);
+      if (
+        "responseStatus" in resource &&
+        typeof resource.responseStatus === "number" &&
+        resource.responseStatus > 0
+      )
+        timing.status = resource.responseStatus;
+    }
+  } catch {
+    // Performance entries are optional.
+  }
+  return timing;
+};
+
+/** Retry only a failed browser import, once, using a caller-supplied second
+ * entry point. Browsers can cache rejected module URLs for the page lifetime.
+ * Never execute a URL taken from an exception, reload, or clear another failure. */
+export const loadAssetWithRecovery = async <T>(
+  load: () => Promise<T>,
+  options: {
+    retry: () => Promise<T>;
+    onResult?: (diagnostic: AssetImportDiagnostic) => void;
+  },
+): Promise<T> => {
+  const started = Date.now();
+  try {
+    return await load();
+  } catch (error) {
+    if (typeof window === "undefined" || !isImportFailure(error)) throw error;
+    const initial = importTiming(error);
+    const notify = (
+      outcome: AssetImportDiagnostic["outcome"],
+      retry?: AssetImportTiming,
+    ) => {
+      try {
+        options.onResult?.({
+          outcome,
+          initial,
+          ...(retry ? { retry } : {}),
+          attempts: outcome === "offline" ? 1 : 2,
+          online:
+            typeof navigator === "undefined" || navigator.onLine !== false,
+          elapsedMs: Math.max(0, Date.now() - started),
+        });
+      } catch {
+        // Diagnostics cannot invalidate a successful import.
+      }
+    };
+    if (typeof navigator !== "undefined" && navigator.onLine === false) {
+      notify("offline");
+      reportAssetLoadFailure(error);
+      throw error;
+    }
+    try {
+      const result = await options.retry();
+      notify("recovered");
+      return result;
+    } catch (retryError) {
+      if (!isImportFailure(retryError)) throw retryError;
+      notify("failed", importTiming(retryError));
+      reportAssetLoadFailure(error);
+      throw retryError;
+    }
+  }
+};

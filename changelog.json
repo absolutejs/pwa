@@ -6,6 +6,20 @@
 			"changes": [
 				{
 					"kind": "added",
+					"summary": "Retry a failed browser import once through a trusted alternate loader, report network and recovery diagnostics, and offer manual recovery if needed",
+					"symbols": [
+						"loadAssetWithRecovery",
+						"AssetImportDiagnostic"
+					]
+				}
+			],
+			"date": "2026-12-14",
+			"version": "0.18.5"
+		},
+		{
+			"changes": [
+				{
+					"kind": "added",
 					"summary": "A push can ask to stay out of the way: with quietWhenFocused, the service worker closes the notification as soon as it is shown when a focused window is already on its page",
 					"symbols": [
 						"WebPushPayload",
