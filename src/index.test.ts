@@ -82,3 +82,47 @@ describe("parseWebPushSubscription", () => {
     expect(parseWebPushSubscription(value)).toBeNull();
   });
 });
+
+describe("pushServiceWorker quietWhenFocused", () => {
+  type Shown = { close: () => void; closed: boolean; data: { portable: { id: string } } };
+  type Client = { focused: boolean; url: string; visibilityState: string; postMessage: () => void };
+  const run = async (payload: Record<string, unknown>, clients: Client[]) => {
+    const listeners: Record<string, (event: unknown) => void> = {};
+    const shown: Shown[] = [];
+    const self = {
+      addEventListener: (name: string, listener: (event: unknown) => void) => {
+        listeners[name] = listener;
+      },
+      clients: { claim: async () => undefined, matchAll: async () => clients },
+      location: { origin: "https://app.example" },
+      registration: {
+        getNotifications: async () => shown,
+        showNotification: async (_title: string, options: { data: Shown["data"] }) => {
+          const notice: Shown = { close: () => { notice.closed = true; }, closed: false, data: options.data };
+          shown.push(notice);
+        },
+      },
+    };
+    new Function("self", pushServiceWorker())(self);
+    let work: Promise<unknown> = Promise.resolve();
+    listeners.push?.({ data: { json: () => payload }, waitUntil: (promise: Promise<unknown>) => { work = promise; } });
+    await work;
+
+    return shown;
+  };
+  const client = (url: string, focused = true, visibilityState = "visible"): Client => ({ focused, postMessage: () => undefined, url, visibilityState });
+  const payload = { body: "b", id: "n1", quietWhenFocused: true, title: "Done", url: "/portal/projects/p1" };
+
+  test("closes the notice when a focused window is on its page", async () => {
+    const shown = await run(payload, [client("https://app.example/portal/projects/p1/studio")]);
+    expect(shown).toHaveLength(1);
+    expect(shown[0]?.closed).toBe(true);
+  });
+
+  test("keeps it for a background window, another page, or without the flag", async () => {
+    expect((await run(payload, [client("https://app.example/portal/projects/p1", false, "hidden")]))[0]?.closed).toBe(false);
+    expect((await run(payload, [client("https://app.example/portal/projects/p2")]))[0]?.closed).toBe(false);
+    expect((await run({ ...payload, quietWhenFocused: false }, [client("https://app.example/portal/projects/p1")]))[0]?.closed).toBe(false);
+    expect((await run(payload, []))[0]?.closed).toBe(false);
+  });
+});

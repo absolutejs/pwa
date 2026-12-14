@@ -278,7 +278,8 @@ self.addEventListener('fetch', function (event) {
  *  request (same-origin, with cookies) instead of opening a tab. Pass `offline`
  *  to also cache an app shell + fallback page, or `resubscribe` to auto-recover
  *  a browser-rotated subscription. The push payload should be JSON:
- *  `{ title, body, url, tag, icon, badge, actions, actionRequests }`. */
+ *  `{ title, body, url, tag, icon, badge, actions, actionRequests,
+ *  quietWhenFocused }`. */
 export const pushServiceWorker = (
   options: ServiceWorkerOptions = {},
 ): string => {
@@ -337,6 +338,28 @@ self.addEventListener('push', function (event) {
       portable: portable
     }
   });
+  // Someone already looking at the page the notice is about doesn't need it.
+  // Browsers expect every push to show something, so it is shown and closed
+  // straight away rather than skipped.
+  if (data.quietWhenFocused) {
+    var quietTarget = pwaSameOriginUrl(data.url || '/', null);
+    display = display.then(function () {
+      if (!quietTarget) return;
+      return self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(function (list) {
+        var watching = list.some(function (client) {
+          return client.focused && client.visibilityState === 'visible' &&
+            pwaSameOriginUrl(client.url, null) !== null &&
+            pwaSameOriginUrl(client.url, null).pathname.indexOf(quietTarget.pathname) === 0;
+        });
+        if (!watching) return;
+        return self.registration.getNotifications().then(function (shown) {
+          shown.forEach(function (notice) {
+            if (notice.data && notice.data.portable && notice.data.portable.id === portable.id) notice.close();
+          });
+        });
+      });
+    });
+  }
   event.waitUntil(Promise.all([display, notifyClients]));
 });
 function pwaSameOriginUrl(value, fallback) {
@@ -462,6 +485,11 @@ export type WebPushPayload = {
   actionRequests?: Record<string, WebPushActionRequest>;
   /** Per-action application route opened when no authenticated request is configured. */
   actionLinks?: Record<string, string>;
+  /** Close the notification as soon as it is shown when a focused, visible
+   *  window of this origin is already on `url` (or a page under it): the
+   *  person is looking at what it is about. Browsers expect each push to show
+   *  a notification, so it is shown and closed rather than skipped. */
+  quietWhenFocused?: boolean;
   /** Unread/pending count to show on the app icon badge (0 clears it). The SW
    *  applies it on receipt, so the badge updates even with no window open. */
   badgeCount?: number;
