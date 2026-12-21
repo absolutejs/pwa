@@ -1,8 +1,12 @@
 import { expect, test } from "bun:test";
-import { startAppUpdateChecks, type ReleaseCheckDiagnostic } from "./client";
+import {
+  isReleaseCheckRequest,
+  startAppUpdateChecks,
+  type ReleaseCheckDiagnostic,
+} from "./client";
 
 const setup = (
-  fetcher: () => Promise<Response>,
+  fetcher: (url: string, init: RequestInit) => Promise<Response>,
   callback?: (event: ReleaseCheckDiagnostic) => void,
 ) => {
   const originals = ["window", "document", "navigator"].map(
@@ -350,6 +354,44 @@ test("cleanup of active work is synchronous, idempotent, removes listeners and s
     await Bun.sleep(300);
     expect(calls).toBe(1);
     expect(fixture.diagnostics).toHaveLength(1);
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("only the active version check and its retry own request diagnostics", async () => {
+  const signals: AbortSignal[] = [];
+  const matches: boolean[][] = [];
+  const fixture = setup(async (url, init) => {
+    const signal = init.signal!;
+    signals.push(signal);
+    const request = { signal, method: "GET", url };
+    matches.push([
+      isReleaseCheckRequest(request),
+      isReleaseCheckRequest({ ...request, method: "POST" }),
+      isReleaseCheckRequest({ ...request, url: url + "/other" }),
+      isReleaseCheckRequest({
+        ...request,
+        signal: new AbortController().signal,
+      }),
+      isReleaseCheckRequest({ ...request, signal: undefined }),
+    ]);
+    if (signals.length === 1) throw new TypeError("network");
+    return Response.json({ commit: "a" });
+  });
+  try {
+    await Bun.sleep(320);
+    expect(matches).toEqual(Array(2).fill([true, false, false, false, false]));
+    expect(signals[1]).not.toBe(signals[0]);
+    for (const signal of signals)
+      expect(
+        isReleaseCheckRequest({
+          signal,
+          method: "GET",
+          url: "https://example.com/version",
+        }),
+      ).toBe(false);
+    expect(fixture.diagnostics.at(-1)?.outcome).toBe("recovered");
   } finally {
     fixture.cleanup();
   }

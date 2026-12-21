@@ -310,6 +310,13 @@ never reloads automatically. Render your app's persistent Update now button and
 call `applyUpdate()` only from that user action. A waiting worker activates first;
 otherwise it performs one reload. Failed activation lookups can be retried.
 
+When your `onReleaseCheck` callback handles terminal failures, pass
+`isReleaseCheckRequest` from `@absolutejs/pwa/client` to your fetch observer
+to identify individual monitored attempts by method, URL and abort signal.
+Keep request breadcrumbs and report `exhausted` once. Recovery, page exits
+and deferred retries remain available as diagnostics. Other requests to the
+same endpoint retain their usual reporting.
+
 ### Automatic updates
 
 `startAutoUpdate()` applies a discovered update on its own, at a moment that

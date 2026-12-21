@@ -1230,6 +1230,21 @@ export type ReleaseCheckDiagnostic = {
   visibility: string;
 };
 
+// Match the actual attempt, never every request to a common endpoint.
+// The signal is local to the browser. No header, query or request ID is needed.
+const releaseCheckRequests = new WeakMap<AbortSignal, string>();
+
+/** True only during a diagnostic-enabled, retry-managed version GET.
+ * Use this with a fetch observer when onReleaseCheck owns terminal alerts. */
+export const isReleaseCheckRequest = (request: {
+  method: string;
+  url: string;
+  signal?: AbortSignal | null;
+}): boolean =>
+  request.signal != null &&
+  request.method === "GET" &&
+  releaseCheckRequests.get(request.signal) === request.url;
+
 export type AppUpdateCheckOptions = {
   /** Release embedded in this page. Omit to check only service workers. */
   currentRelease?: string;
@@ -1396,6 +1411,8 @@ export const startAppUpdateChecks = (
       try {
         release = await Promise.race([
           (async () => {
+            if (options.onReleaseCheck)
+              releaseCheckRequests.set(activeController.signal, endpoint!.href);
             const response = await window.fetch(endpoint!.href, {
               cache: "no-store",
               credentials: "same-origin",
@@ -1444,6 +1461,7 @@ export const startAppUpdateChecks = (
         if (timer !== undefined) window.clearTimeout(timer);
         if (onAbort)
           activeController.signal.removeEventListener("abort", onAbort);
+        releaseCheckRequests.delete(activeController.signal);
         if (controller === activeController) controller = undefined;
       }
       if (terminal || stopped || pageSuspended) return;
