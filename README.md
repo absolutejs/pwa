@@ -294,10 +294,6 @@ Every client function is feature-safe (no-ops when the APIs are missing or durin
 SSR). `subscribeToPush` throws `Error("notification-permission-denied")` on a hard
 permission denial so you can message it.
 
-## License
-
-MIT
-
 ### Long-lived tab updates
 
 Subscribe with `onUpdateAvailable` before calling `startAppUpdateChecks({
@@ -362,3 +358,7 @@ Consumers upgrading to 0.18 should accept these additional outcomes and the
 `pageshow` trigger. Flush lifecycle diagnostics with an unload-safe transport;
 delivery when the browser process is killed remains best-effort. No diagnostics
 are persisted by this package, and ordinary successful polls stay quiet.
+
+## License
+
+Business Source License 1.1. Production use is free except offering it as a competing hosted web push notification or progressive web app delivery service (such as OneSignal, Pusher Beams, or Braze); see the Additional Use Grant in [LICENSE](./LICENSE). Converts to Apache 2.0 on December 9, 2030.
