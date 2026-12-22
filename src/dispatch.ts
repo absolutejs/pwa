@@ -1,4 +1,9 @@
-import type { WebPushPayload, WebPushSender } from "./index";
+import type {
+  WebPushFailure,
+  WebPushPayload,
+  WebPushSendResult,
+  WebPushSender,
+} from "./index";
 
 type DispatchPushMessage = {
   actions?: ReadonlyArray<{ deepLink?: string; id: string; label: string }>;
@@ -26,8 +31,47 @@ type DispatchPushAdapter = {
   }>;
 };
 
-const sendFailure = (status: number, message: string) =>
-  Object.assign(new Error(message), { status });
+/* What Dispatch reads off an error (`dispatchFailure`, 0.10.4+; older
+ * versions ignore it): "person" is one device, not the provider. */
+const HINTS: Record<WebPushFailure, string> = {
+  "invalid-subscription": "person",
+  "not-configured": "not-configured",
+  timeout: "timeout",
+  unreachable: "down",
+};
+const MESSAGES: Record<WebPushFailure, string> = {
+  "invalid-subscription": "Web Push subscription is malformed.",
+  "not-configured": "Web Push has no VAPID keys configured.",
+  timeout: "Web Push service did not answer in time.",
+  unreachable: "Web Push service could not be reached.",
+};
+
+const STATUSES: Partial<Record<WebPushFailure, number>> = {
+  timeout: 504,
+  unreachable: 503,
+};
+
+/** The error a failed send throws, saying what it means: the push service's
+ *  own status when it answered, a hint otherwise. */
+const sendFailure = (result: WebPushSendResult) => {
+  if (result.gone)
+    return Object.assign(
+      new Error("Web Push subscription is no longer valid."),
+      { dispatchFailure: "person", status: result.status ?? 410 },
+    );
+  if (result.status !== undefined)
+    return Object.assign(
+      new Error(`Web Push service answered ${result.status}.`),
+      { status: result.status },
+    );
+  const failure = result.failure ?? "unreachable";
+  // Dispatch before 0.10.4 reads only a status: keep "try again" readable.
+  const status = STATUSES[failure];
+  return Object.assign(new Error(MESSAGES[failure]), {
+    dispatchFailure: HINTS[failure],
+    ...(status === undefined ? {} : { status }),
+  });
+};
 
 const payloadFor = (message: DispatchPushMessage): WebPushPayload => ({
   actions: message.actions?.map((action) => ({
@@ -63,10 +107,7 @@ export const createWebPushDispatchAdapter = (
         subscription.subscription,
         payloadFor(message),
       );
-      if (result.gone)
-        throw sendFailure(410, "Web Push subscription is no longer valid.");
-      if (!result.ok)
-        throw sendFailure(503, "Web Push provider delivery failed.");
+      if (!result.ok) throw sendFailure(result);
 
       return { at: Date.now(), provider: "webpush" };
     },

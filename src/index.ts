@@ -500,11 +500,32 @@ export type WebPushConfig = {
   privateKey: string;
   /** A `mailto:` or URL identifying the application server to push services. */
   subject: string;
+  /** How long a push service may take to answer. Default 10000 ms. */
+  timeoutMs?: number;
 };
 
+/** Why a send failed when the push service gave no status: VAPID keys aren't
+ *  set, the push service couldn't be reached or didn't answer in time, or the
+ *  subscription itself is malformed (one device's problem). */
+export type WebPushFailure =
+  | "not-configured"
+  | "unreachable"
+  | "timeout"
+  | "invalid-subscription";
+
 /** Outcome of one send. `gone` means the push service reported the endpoint
- *  permanently dead (404/410) — drop it from your store. */
-export type WebPushSendResult = { ok: boolean; gone: boolean };
+ *  permanently dead (404/410) — drop it from your store. A failure says why:
+ *  `status` when the push service answered (401/403 is your VAPID key, 413
+ *  the payload, 429 its rate limit), otherwise `failure`. */
+export type WebPushSendResult = {
+  ok: boolean;
+  gone: boolean;
+  status?: number;
+  failure?: WebPushFailure;
+};
+
+/* Longer than a healthy push service answer; a hung send is a failure. */
+const DEFAULT_TIMEOUT_MS = 10_000;
 
 // HTTP codes the push service returns for a subscription that no longer exists.
 const GONE = 410;
@@ -530,22 +551,52 @@ export const createWebPush = (config: Partial<WebPushConfig> = {}) => {
     subscription: WebPushSubscription,
     payload: WebPushPayload,
   ): Promise<WebPushSendResult> => {
-    if (!configured) return { gone: false, ok: false };
+    if (!configured)
+      return { failure: "not-configured", gone: false, ok: false };
+    let request: ReturnType<typeof webpush.generateRequestDetails>;
     try {
-      await webpush.sendNotification(subscription, JSON.stringify(payload));
-
-      return { gone: false, ok: true };
+      request = webpush.generateRequestDetails(
+        subscription,
+        JSON.stringify(payload),
+      );
+    } catch {
+      // web-push refuses a subscription it can't encrypt for.
+      return { failure: "invalid-subscription", gone: false, ok: false };
+    }
+    let status: number;
+    try {
+      /* Sent with fetch, not web-push's own request: under Bun, node:https
+       * never times out a stalled TLS handshake, and a send must end. */
+      const response = await fetch(request.endpoint, {
+        body: request.body ?? null,
+        headers: Object.fromEntries(
+          Object.entries(request.headers)
+            .filter(([name]) => name.toLowerCase() !== "content-length")
+            .map(([name, value]) => [name, String(value)]),
+        ),
+        method: request.method,
+        redirect: "error",
+        signal: AbortSignal.timeout(config.timeoutMs ?? DEFAULT_TIMEOUT_MS),
+      });
+      status = response.status;
+      await response.body?.cancel();
     } catch (error) {
-      const statusCode =
-        isRecord(error) && typeof error.statusCode === "number"
-          ? error.statusCode
-          : 0;
-
       return {
-        gone: statusCode === GONE || statusCode === NOT_FOUND,
+        failure:
+          isRecord(error) && error.name === "TimeoutError"
+            ? "timeout"
+            : "unreachable",
+        gone: false,
         ok: false,
       };
     }
+    if (status >= 200 && status < 300) return { gone: false, ok: true };
+
+    return {
+      gone: status === GONE || status === NOT_FOUND,
+      ok: false,
+      status,
+    };
   };
 
   /** Fan a payload out to many devices. Returns the endpoints that are gone so
@@ -553,8 +604,11 @@ export const createWebPush = (config: Partial<WebPushConfig> = {}) => {
   const sendMany = async (
     subscriptions: WebPushSubscription[],
     payload: WebPushPayload,
-  ): Promise<{ gone: string[] }> => {
-    if (!configured || subscriptions.length === 0) return { gone: [] };
+  ): Promise<{
+    gone: string[];
+    failed: Array<{ endpoint: string } & WebPushSendResult>;
+  }> => {
+    if (subscriptions.length === 0) return { failed: [], gone: [] };
     const results = await Promise.all(
       subscriptions.map(async (subscription) => ({
         endpoint: subscription.endpoint,
@@ -563,6 +617,11 @@ export const createWebPush = (config: Partial<WebPushConfig> = {}) => {
     );
 
     return {
+      // Everything else that failed, with why: a wrong VAPID key fails every
+      // one of these, and isn't a reason to prune anything.
+      failed: results
+        .filter((entry) => !entry.result.ok && !entry.result.gone)
+        .map((entry) => ({ endpoint: entry.endpoint, ...entry.result })),
       gone: results
         .filter((entry) => entry.result.gone)
         .map((entry) => entry.endpoint),
