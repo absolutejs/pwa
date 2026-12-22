@@ -265,7 +265,7 @@ export const manifest = defineManifest<PwaConfig, WebPushSender>()({
     },
     {
       description:
-        "The VAPID sender. Fan out with push.sendMany(subscriptions, payload) and prune the endpoints it reports gone.",
+        "The VAPID sender. Fan out with push.sendMany(subscriptions, payload), prune the endpoints it reports gone, and log the ones it reports failed (with status or failure; never prune those).",
       id: "web-push",
       server: {
         code: "const push = createWebPush({ privateKey: ${env.VAPID_PRIVATE_KEY}, publicKey: ${env.VAPID_PUBLIC_KEY}, ...${settings.webPush} });",

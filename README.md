@@ -53,13 +53,22 @@ const push = createWebPush({
 });
 
 // Fan out to a user's devices; prune whatever it reports gone.
-const { gone } = await push.sendMany(subscriptions, {
+const { gone, failed } = await push.sendMany(subscriptions, {
   title: "New match",
   body: "Acme Co. just replied.",
   url: "/inbox",
 });
 await pruneEndpoints(gone); // your storage
+// Everything else that failed, with why. Never prune these: a 401/403 is
+// your VAPID key, 413 the payload, 429 the push service's rate limit.
+for (const { status, failure } of failed) log(status ?? failure);
 ```
+
+Each send says why it failed: `status` when the push service answered,
+otherwise `failure` (`not-configured`, `unreachable`, `timeout` after
+`timeoutMs`, default 10 s, or `invalid-subscription` for a device whose keys
+can't be encrypted for). Pushes go out through `fetch` with a real deadline;
+under Bun, `node:https` never times out a stalled TLS handshake.
 
 Mounting is yours. With Elysia:
 
@@ -101,7 +110,11 @@ trusted server record even when no page is open.
 
 Dispatch users can import `createWebPushDispatchAdapter` from
 `@absolutejs/pwa/dispatch`; it maps provider-neutral messages to the Web Push
-sender and classifies gone/retryable results for lifecycle retirement.
+sender and says what each failure means: the push service's own status
+(so Dispatch reads a wrong VAPID key as credentials, not an outage), or a
+`dispatchFailure` hint (`not-configured`, `timeout`, `down`, or `person` for
+one dead or malformed device). Dispatch's health then judges Web Push like
+any other provider.
 
 ## Client
 
