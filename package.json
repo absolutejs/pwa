@@ -1,6 +1,6 @@
 {
   "name": "@absolutejs/pwa",
-  "version": "0.20.0",
+  "version": "0.21.0",
   "description": "Framework-agnostic installability, offline Sync, service workers, and Web Push for AbsoluteJS apps",
   "repository": {
     "type": "git",
@@ -41,7 +41,7 @@
     "prepublishOnly": "bun run check:package"
   },
   "dependencies": {
-    "@absolutejs/dispatch": "^0.13.0",
+    "@absolutejs/dispatch": "^0.14.0",
     "@absolutejs/devices": ">=0.6.0 <0.8.0",
     "@absolutejs/sync": ">=3.4.6 <5",
     "web-push": "^3.6.7",

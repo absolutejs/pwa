@@ -311,3 +311,10 @@ are persisted by this package, and ordinary successful polls stay quiet.
 ## License
 
 Business Source License 1.1. Production use is free except offering it as a competing hosted web push notification or progressive web app delivery service (such as OneSignal, Pusher Beams, or Braze); see the Additional Use Grant in [LICENSE](./LICENSE). Converts to Apache 2.0 on December 9, 2030.
+
+### 0.21 migration
+
+Upgrade Dispatch to 0.14 and quarantine pending notifications.
+Prepare notificationRequest for each fanoutMessage and registration before
+enqueue. Supply protection.preferences.verify for every standalone send.
+A suppressed result is terminal. Recheck permission for any new operation.

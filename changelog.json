@@ -8,6 +8,24 @@
 					"kind": "breaking",
 					"migration": {
 						"manual": true,
+						"instruction": "Bind current preferences for each verified Web Push registration before enqueue."
+					},
+					"summary": "Require recipient approval and revision checks on standalone Web Push sends.",
+					"symbols": [
+						"createWebPush",
+						"manifest"
+					]
+				}
+			],
+			"date": "2026-12-23",
+			"version": "0.21.0"
+		},
+		{
+			"changes": [
+				{
+					"kind": "breaking",
+					"migration": {
+						"manual": true,
 						"instruction": "Use sender.managed with Dispatch 0.13, exact service origins, Auth 0.119 and Devices. Replace raw helpers and automatic rotation with foreground verified enrollment and server-approved actions."
 					},
 					"summary": "Protect Web Push acceptance and preserve account ownership through rotation and offline removal.",

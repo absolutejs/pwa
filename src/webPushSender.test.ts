@@ -67,6 +67,7 @@ test("live path binds sender, subscription and acceptance to one protected attem
       expiresAt: Date.now() + 30000,
     }),
     verifyAcceptance: async () => true,
+    preferences: { verify: async () => true },
     retriesDisabled: async () => true,
     native: {
       verifyRegistration: async () => true,
@@ -101,6 +102,28 @@ test("live path binds sender, subscription and acceptance to one protected attem
         idempotencyKey: "v1:" + id,
         body: "hello",
       });
+    expect(
+      (
+        await sender.send(
+          {
+            ...options,
+            policies: [
+              {
+                name: "deny",
+                evaluate: async () => ({
+                  allowed: false as const,
+                  reason: "denied",
+                  code: "DENY",
+                }),
+              },
+            ],
+          },
+          target,
+          { idempotencyKey: "v1:denied", body: "hello" },
+        )
+      ).suppressed,
+    ).toBe(1);
+    expect(count).toBe(0);
     expect((await send("one")).accepted).toBe(1);
     expect(url).toBe("https://push.invalid/a");
     expect(auth).toContain(keys.publicKey);

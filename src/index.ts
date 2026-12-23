@@ -2,6 +2,7 @@ import {
   consumeNativePushPermit,
   createPushLifecycle,
   type DispatchProtection,
+  type DispatchPolicy,
   type PushSubscriptionStore,
   type PushAdapter,
   type PushMessage,
@@ -596,10 +597,12 @@ export const createWebPush = (config: Partial<WebPushConfig> = {}) => {
   }
   const managed = (options: {
     protection: DispatchProtection;
+    policies?: ReadonlyArray<DispatchPolicy>;
     store: PushSubscriptionStore;
   }) =>
     createPushLifecycle({
       protection: options.protection,
+      ...(options.policies ? { policies: options.policies } : {}),
       store: options.store,
       adapterFor,
       maxAttempts: 1,
