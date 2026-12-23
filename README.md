@@ -44,102 +44,42 @@ export const sw = pushServiceWorker({
   sync: true,
 });
 
-// VAPID sender — pass empty/unset keys and it no-ops (isConfigured() === false),
-// so push degrades gracefully to your email/in-app fallback.
-const push = createWebPush({
+const sender = createWebPush({
+  origins: ["https://push.example.org"],
+  subject: "mailto:ops@example.org",
   publicKey: process.env.VAPID_PUBLIC_KEY,
   privateKey: process.env.VAPID_PRIVATE_KEY,
-  subject: "mailto:you@example.com",
 });
-
-// Fan out to a user's devices; prune whatever it reports gone.
-const { gone, failed } = await push.sendMany(subscriptions, {
-  title: "New match",
-  body: "Acme Co. just replied.",
-  url: "/inbox",
+const registrar = sender.managed({store, protection});
+const report = await sender.send({store, protection}, {tenant, userId}, {
+  body: "Ready", idempotencyKey: "new:notice-123",
 });
-await pruneEndpoints(gone); // your storage
-// Everything else that failed, with why. Never prune these: a 401/403 is
-// your VAPID key, 413 the payload, 429 the push service's rate limit.
-for (const { status, failure } of failed) log(status ?? failure);
 ```
 
-Each send says why it failed: `status` when the push service answered,
-otherwise `failure` (`not-configured`, `unreachable`, `timeout` after
-`timeoutMs`, default 10 s, or `invalid-subscription` for a device whose keys
-can't be encrypted for). Pushes go out through `fetch` with a real deadline;
-under Bun, `node:https` never times out a stalled TLS handshake.
+## 0.20 migration
 
-Mounting is yours. With Elysia:
+Upgrade Dispatch to 0.13 and Auth to 0.119 together. Stop old writers and workers, inventory and remove legacy registrations after review, and require fresh enrollment. Configure the actual exact HTTPS push origins. Each sender uses its own VAPID pair. Return sender.nativeRoute for Web Push from Auth's server-owned route callback. Configure Dispatch's protected store, durable grants, live authorization, protected capture, registration and removal verification. Check device proof and subscription ownership independently. Standalone send and the Dispatch adapter require the same guarded lifecycle. Replace sendMany with a scoped target. The adapter accepts only its frozen subscription and a single-use Dispatch permit.
 
-```ts
-new Elysia()
-  .get("/manifest.webmanifest", ({ set }) => {
-    set.headers["content-type"] = "application/manifest+json";
-    return manifest;
-  })
-  .get("/sw.js", ({ set }) => {
-    set.headers["content-type"] = "text/javascript";
-    set.headers["service-worker-allowed"] = "/";
-    return sw;
-  });
-```
+A 201 with a same-origin Location records acceptance. Review other outcomes except verified 404 and 410, which conditionally retire the exact revision. Recover saved rejection evidence through recoverNativePush. Track delivery independently with verified device acknowledgements using absolutePushReceipt in the notification data.
 
-## Portable push in AbsoluteJS
-
-In an AbsoluteJS application, importing `pushNotifications` and enabling `pwa`
-automatically generates the browser adapter and subscription-rotation worker.
-Set the public `VAPID_PUBLIC_KEY` in the build environment; keep
-`VAPID_PRIVATE_KEY` only in the trusted delivery process. Configure Auth once
-with a Dispatch lifecycle at `auth({ push: ... })`. The browser can submit only
-its provider credential and opaque installation ID—Auth derives user, tenant,
-and topics on the server.
-
-```ts
-import { pushNotifications } from "@absolutejs/devices";
-
-await pushNotifications.requestPermission();
-await pushNotifications.enable();
-```
-
-The same page code uses APNs/FCM in a Capacitor shell and Web Push in a browser.
-For direct PWA integrations, pass `push` to `registerServiceWorker()` or call
-`configurePwaPush()` explicitly. Installation identity is shared with the
-service worker in IndexedDB so browser subscription rotation updates the same
-trusted server record even when no page is open.
-
-Dispatch users can import `createWebPushDispatchAdapter` from
-`@absolutejs/pwa/dispatch`; it maps provider-neutral messages to the Web Push
-sender and says what each failure means: the push service's own status
-(so Dispatch reads a wrong VAPID key as credentials, not an outage), or a
-`dispatchFailure` hint (`not-configured`, `timeout`, `down`, or `person` for
-one dead or malformed device). Dispatch's health then judges Web Push like
-any other provider.
+Serve the new worker before enrolling clients. Configure actionRoutes on pushServiceWorker with root-relative POST routes. A route must check the current authenticated principal, request origin, exact receipt, active revision and allowed action, then atomically claim it before acting. Payloads cannot choose the request URL, method or body. Require a fresh decision for each click.
 
 ## Client
 
 ```ts
-import {
-  registerServiceWorker,
-  getPushStatus,
-  subscribeToPush,
-  unsubscribeFromPush,
-} from "@absolutejs/pwa/client";
+import { configurePwaPush, registerServiceWorker } from "@absolutejs/pwa/client";
+import { pushNotifications } from "@absolutejs/devices";
 
-// At boot. By default this waits for page load, then retries transient
-// browser/network failures up to three total attempts.
-await registerServiceWorker(); // defaults to "/sw.js"
-
-// Toggle on: returns the subscription JSON — send it through your typed API.
-const subscription = await subscribeToPush(vapidPublicKey);
-await api.push.subscriptions.post(subscription);
-
-// Toggle off: returns the endpoint to drop server-side.
-const endpoint = await unsubscribeFromPush();
-await api.push.subscriptions.delete({ endpoint });
-
-const status = await getPushStatus(); // { supported, permission, subscribed }
+await registerServiceWorker("/sw.js");
+await configurePwaPush({ applicationServerKey: vapidPublicKey });
+// From a user gesture
+await pushNotifications.requestPermission();
+await pushNotifications.enable();
+// Before ending the authenticated session
+await pushNotifications.disable();
 ```
+
+Replace raw subscribe and unsubscribe helpers with the Devices capability. Use a secure context with Web Locks and IndexedDB. Reserve one push installation per origin. On rotation, re-enable in the foreground after checking the account. Permission loss and disable stop notifications and unsubscribe locally. Retry pending removal with the original account when online. An ambiguous first registration, a legacy installation or a lost removal acknowledgement needs recoverPushInstallation with independent server-side confirmation of removal. Never clear browser state to work around a conflict.
 
 ### Offline Sync
 
@@ -302,10 +242,6 @@ await applyUpdate();
 The service worker must be built without `skipWaiting` (the default) so it waits
 for explicit user consent. Repeated release-probe and service-worker signals
 merge into one prompt instead of creating competing reload paths.
-
-Every client function is feature-safe (no-ops when the APIs are missing or during
-SSR). `subscribeToPush` throws `Error("notification-permission-denied")` on a hard
-permission denial so you can message it.
 
 ### Long-lived tab updates
 

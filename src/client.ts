@@ -671,7 +671,8 @@ const pushRuntimeSetting = async (value?: string | null) => {
           : value === null
             ? store.delete(PUSH_INSTALLATION_KEY)
             : store.put(value, PUSH_INSTALLATION_KEY);
-      request.onsuccess = () =>
+      transaction.onabort = () => reject(transaction.error);
+      transaction.oncomplete = () =>
         resolve(
           value === undefined && typeof request.result === "string"
             ? request.result
@@ -702,19 +703,55 @@ const subscriptionBody = (subscription: PushSubscription) => {
   };
 };
 
-const ownershipConflict = async (response: Response) => {
-  if (response.status !== 409) return false;
-  const body: unknown = await response
-    .clone()
-    .json()
-    .catch(() => undefined);
-  return (
-    typeof body === "object" &&
-    body !== null &&
-    Reflect.get(body, "code") === "installation-ownership"
-  );
+type Binding = {
+  state: "active" | "pending" | "paused" | "starting";
+  installationId?: string;
+  revision?: string;
+  endpoint: string;
+  key: string;
 };
-
+const binding = async (): Promise<Binding | null> => {
+  const raw = await pushRuntimeSetting();
+  if (raw === null) return null;
+  try {
+    const row = JSON.parse(raw);
+    if (row && typeof row.endpoint === "string" && typeof row.key === "string")
+      return row;
+  } catch {}
+  throw Error("Legacy installation needs reviewed recovery");
+};
+const lockPush = <T>(work: () => Promise<T>) =>
+  navigator.locks.request("absolute-push", work);
+const saveBinding = (value: Binding) =>
+  pushRuntimeSetting(JSON.stringify(value));
+async function stopLocal(registration: ServiceWorkerRegistration) {
+  const close = registration
+    .getNotifications()
+    .then((list) => {
+      for (const n of list) n.close();
+    })
+    .catch(() => false);
+  const sub = await registration.pushManager.getSubscription();
+  if (
+    sub &&
+    !(await sub.unsubscribe()) &&
+    (await registration.pushManager.getSubscription())
+  )
+    throw Error("Unsubscribe pending");
+  if ((await close) === false) throw Error("Notification cleanup pending");
+}
+/** Invoke after independent server-side review of a lost response or legacy installation. */
+export async function recoverPushInstallation(
+  verify: (saved: string) => Promise<boolean>,
+) {
+  return lockPush(async () => {
+    const raw = await pushRuntimeSetting();
+    if (!raw || (await verify(raw)) !== true)
+      throw Error("Verified removal required");
+    await stopLocal(await navigator.serviceWorker.ready);
+    await pushRuntimeSetting(null);
+  });
+}
 const requirePushResponse = async (response: Response, operation: string) => {
   if (!response.ok)
     throw new DeviceError(
@@ -729,13 +766,19 @@ const createPwaPushCapability = (
   registration: ServiceWorkerRegistration,
 ): DevicePushNotificationsCapability => {
   const endpoint = exactOriginUrl(options.endpoint ?? PUSH_ROUTE);
+  const key = options.applicationServerKey;
   const register = async (
     subscription: PushSubscription,
-    installationId?: string | null,
+    previous: Binding | null,
   ) =>
     fetch(endpoint, {
       body: JSON.stringify({
-        ...(installationId ? { installationId } : {}),
+        ...(previous
+          ? {
+              installationId: previous.installationId,
+              expectedRevision: previous.revision,
+            }
+          : {}),
         ...(navigator.language ? { locale: navigator.language } : {}),
         platform: "webpush",
         subscription: subscriptionBody(subscription),
@@ -746,6 +789,7 @@ const createPwaPushCapability = (
         "content-type": "application/json",
       },
       method: "POST",
+      signal: AbortSignal.timeout(10000),
       redirect: "error",
     });
 
@@ -758,75 +802,111 @@ const createPwaPushCapability = (
             message: "Web Push is unavailable in this browser context.",
             reason: "unsupported",
           },
-    disable: async () => {
-      try {
-        const installationId = await pushRuntimeSetting();
-        if (installationId) {
-          const response = await fetch(endpoint, {
-            body: JSON.stringify({ installationId }),
-            credentials: "include",
-            headers: {
-              accept: "application/json",
-              "content-type": "application/json",
-            },
-            method: "DELETE",
-            redirect: "error",
-          });
-          if (!(await ownershipConflict(response)))
-            await requirePushResponse(response, "removal");
+    disable: () =>
+      lockPush(async () => {
+        let row;
+        try {
+          row = await binding();
+          if (row) await saveBinding({ ...row, state: "pending" });
+        } finally {
+          await stopLocal(registration);
         }
-        const subscription = await registration.pushManager.getSubscription();
-        await subscription?.unsubscribe();
+        if (!row) return;
+        if (!row.installationId || !row.revision || row.endpoint !== endpoint)
+          throw Error("Reviewed removal required");
+        const response = await fetch(endpoint, {
+          method: "DELETE",
+          credentials: "same-origin",
+          redirect: "error",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            installationId: row.installationId,
+            expectedRevision: row.revision,
+          }),
+          signal: AbortSignal.timeout(10000),
+        });
+        await requirePushResponse(response, "removal");
+        if ((await response.json()).removed !== true)
+          throw Error("Removal unverified");
         await pushRuntimeSetting(null);
-      } catch (error) {
-        throw pushFailure(error, "Web Push removal failed.");
-      }
-    },
-    enable: async () => {
-      if (pushPermission().state !== "granted")
-        throw new DeviceError(
-          "permission-required",
-          "Notification permission must be granted before enabling Web Push.",
-        );
-      let created = false;
-      let subscription = await registration.pushManager.getSubscription();
-      try {
-        if (!subscription) {
-          subscription = await registration.pushManager.subscribe({
-            applicationServerKey: urlBase64ToUint8Array(
-              options.applicationServerKey,
-            ),
+      }),
+    enable: () =>
+      lockPush(async () => {
+        const previous = await binding();
+        if (
+          previous &&
+          (!["active", "paused"].includes(previous.state) ||
+            !previous.installationId ||
+            !previous.revision ||
+            previous.key !== key ||
+            previous.endpoint !== endpoint)
+        )
+          throw Error("Push removal or review required");
+        const allowed = () => pushPermission().state === "granted";
+        if (!allowed())
+          throw new DeviceError(
+            "permission-required",
+            "Grant permission before enabling push",
+          );
+        let sub = await registration.pushManager.getSubscription();
+        if (!previous && sub)
+          throw Error("Unknown subscription requires removal");
+        const applicationServerKey = urlBase64ToUint8Array(key);
+        await saveBinding({ endpoint, key, ...previous, state: "starting" });
+        try {
+          sub ??= await registration.pushManager.subscribe({
+            applicationServerKey,
             userVisibleOnly: true,
           });
-          created = true;
-        }
-        const currentInstallation = await pushRuntimeSetting();
-        let response = await register(subscription, currentInstallation);
-        if (currentInstallation && (await ownershipConflict(response))) {
-          await pushRuntimeSetting(null);
-          response = await register(subscription);
-        }
-        await requirePushResponse(response, "registration");
-        const result: unknown = await response.json();
-        const installationId =
-          typeof result === "object" && result !== null
-            ? Reflect.get(result, "installationId")
-            : undefined;
-        if (
-          typeof installationId !== "string" ||
-          installationId.length === 0 ||
-          installationId.length > 128
-        )
+          const actual = new Uint8Array(
+            sub.options.applicationServerKey ?? new ArrayBuffer(0),
+          );
+          if (
+            !allowed() ||
+            actual.length !== applicationServerKey.length ||
+            actual.some((v, i) => v !== applicationServerKey[i])
+          )
+            throw Error();
+          const response = await register(sub, previous);
+          await requirePushResponse(response, "registration");
+          const { installationId, revision, registered } =
+            await response.json();
+          if (
+            registered !== true ||
+            ![installationId, revision].every(
+              (v) => typeof v === "string" && v.trim() && v.length <= 128,
+            ) ||
+            (previous && installationId !== previous.installationId)
+          )
+            throw Error();
+          await saveBinding({
+            installationId,
+            revision,
+            key,
+            endpoint,
+            state: "pending",
+          });
+          if (
+            !allowed() ||
+            (await registration.pushManager.getSubscription())?.endpoint !==
+              sub.endpoint
+          )
+            throw Error();
+          await saveBinding({
+            installationId,
+            revision,
+            key,
+            endpoint,
+            state: "active",
+          });
+        } catch {
+          await stopLocal(registration);
           throw new DeviceError(
             "failed",
-            "Web Push registration returned an invalid installation identity.",
+            "Web Push registration requires reconciliation.",
           );
-        await pushRuntimeSetting(installationId);
-      } catch (error) {
-        if (created) await subscription?.unsubscribe().catch(() => undefined);
-        throw pushFailure(error, "Web Push registration failed.");
-      }
-    },
+        }
+      }),
     onAction: async (listener) => {
       observePushEvents();
       pushActionListeners.add(listener);
@@ -868,10 +948,25 @@ export const configurePwaPush = async (
   const registration =
     suppliedRegistration ?? (await navigator.serviceWorker.ready);
   removePushAdapter?.();
-  removePushAdapter = installDeviceAdapter({
+  const capability = createPwaPushCapability({ ...options }, registration);
+  const status = await navigator.permissions
+    ?.query({ name: "notifications" })
+    .catch(() => undefined);
+  const withdraw = () => {
+    if (Notification.permission !== "granted")
+      void capability.disable().catch(() => {});
+  };
+  status?.addEventListener("change", withdraw);
+  withdraw();
+
+  const uninstall = installDeviceAdapter({
     ...current,
-    pushNotifications: createPwaPushCapability(options, registration),
+    pushNotifications: capability,
   });
+  removePushAdapter = () => {
+    status?.removeEventListener("change", withdraw);
+    uninstall();
+  };
   observePushEvents();
 
   return { configured: true };
@@ -894,49 +989,12 @@ export const getPushStatus = async (): Promise<PushStatus> => {
 
   return {
     permission: Notification.permission,
-    subscribed: subscription !== null,
+    subscribed:
+      subscription !== null &&
+      Notification.permission === "granted" &&
+      (await binding().catch(() => null))?.state === "active",
     supported: true,
   };
-};
-
-/** Request permission (if needed) and subscribe this device with your VAPID
- *  public key. Returns the subscription JSON to POST to your server, or null if
- *  unsupported. Throws `Error("notification-permission-denied")` on a hard deny
- *  so the UI can message it. */
-export const subscribeToPush = async (
-  vapidPublicKey: string,
-): Promise<PushSubscriptionJSON | null> => {
-  if (!supportsPush()) return null;
-
-  const permission = await Notification.requestPermission();
-  if (permission !== "granted") {
-    throw new Error("notification-permission-denied");
-  }
-
-  const registration = await navigator.serviceWorker.ready;
-  const existing = await registration.pushManager.getSubscription();
-  const subscription =
-    existing ??
-    (await registration.pushManager.subscribe({
-      applicationServerKey: urlBase64ToUint8Array(vapidPublicKey),
-      userVisibleOnly: true,
-    }));
-
-  return subscription.toJSON();
-};
-
-/** Unsubscribe this device locally. Returns the endpoint that was removed (POST
- *  it to your server to drop the row), or null if there was none. */
-export const unsubscribeFromPush = async (): Promise<string | null> => {
-  if (!supportsPush()) return null;
-  const registration = await navigator.serviceWorker.ready;
-  const subscription = await registration.pushManager.getSubscription();
-  if (!subscription) return null;
-
-  const { endpoint } = subscription;
-  await subscription.unsubscribe();
-
-  return endpoint;
 };
 
 // ── Install prompt ───────────────────────────────────────────────────────────

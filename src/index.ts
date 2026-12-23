@@ -1,3 +1,13 @@
+import {
+  consumeNativePushPermit,
+  createPushLifecycle,
+  type DispatchProtection,
+  type PushSubscriptionStore,
+  type PushAdapter,
+  type PushMessage,
+  type PushSubscription as Registration,
+} from "@absolutejs/dispatch";
+import { createHash } from "node:crypto";
 // @absolutejs/pwa — framework-agnostic PWA + Web Push primitives (server).
 //
 // Provides the three server-side pieces every installable, push-capable app
@@ -100,20 +110,6 @@ export type OfflineConfig = {
   cacheName?: string;
 };
 
-/** Re-register a rotated push subscription with no app open. Browsers
- *  occasionally rotate a push subscription's keys and fire
- *  `pushsubscriptionchange`; without handling it, the old endpoint silently
- *  goes dead and the user stops getting push. With this set, the worker
- *  re-subscribes with the same VAPID key and POSTs the fresh subscription to
- *  the same-origin trusted Auth route with its opaque installation identity. */
-export type PushResubscribeConfig = {
-  /** VAPID public key (base64url) — same one passed to `subscribeToPush`. */
-  applicationServerKey: string;
-  /** Root-relative Auth route. Cross-origin URLs are rejected before the
-   *  worker is generated. Defaults to `/auth/push`. */
-  subscribePath?: string;
-};
-
 export type ServiceWorkerOptions = {
   /** Icon shown on the notification + as its badge. */
   icon?: string;
@@ -125,8 +121,7 @@ export type ServiceWorkerOptions = {
    *  client posts `SKIP_WAITING` (via applyUpdate). A fresh first install still
    *  activates right away regardless. */
   skipWaiting?: boolean;
-  /** Auto-recover a rotated push subscription via `pushsubscriptionchange`. */
-  resubscribe?: PushResubscribeConfig;
+  actionRoutes?: Record<string, string>;
   /** Bundle Absolute Sync's finite IndexedDB runner into this worker. The page
    *  provisions its same-origin endpoint and opaque Auth namespace at runtime;
    *  neither credentials nor application data are embedded in this script. */
@@ -142,20 +137,10 @@ const requireRootRelativePath = (value: string) => {
   return `${parsed.pathname}${parsed.search}`;
 };
 
-const resubscribeBlock = (resubscribe: PushResubscribeConfig): string => `
-var PWA_VAPID_KEY = ${JSON.stringify(resubscribe.applicationServerKey)};
-var PWA_SUBSCRIBE_PATH = ${JSON.stringify(requireRootRelativePath(resubscribe.subscribePath ?? "/auth/push"))};
+const stateBlock = `
 var PWA_RUNTIME_DATABASE = 'absolutejs-pwa-runtime-v1';
 var PWA_RUNTIME_STORE = 'settings';
 var PWA_INSTALLATION_KEY = 'push.installation-id';
-function pwaB64ToUint8(base64) {
-  var padding = '='.repeat((4 - base64.length % 4) % 4);
-  var b64 = (base64 + padding).replace(/-/g, '+').replace(/_/g, '/');
-  var raw = self.atob(b64);
-  var out = new Uint8Array(raw.length);
-  for (var i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
-  return out;
-}
 function pwaRuntimeSetting(value) {
   return new Promise(function (resolve, reject) {
     var request = indexedDB.open(PWA_RUNTIME_DATABASE, 1);
@@ -169,48 +154,22 @@ function pwaRuntimeSetting(value) {
       var store = transaction.objectStore(PWA_RUNTIME_STORE);
       var operation = value === undefined ? store.get(PWA_INSTALLATION_KEY) : value === null ? store.delete(PWA_INSTALLATION_KEY) : store.put(value, PWA_INSTALLATION_KEY);
       operation.onerror = function () { database.close(); reject(operation.error); };
-      operation.onsuccess = function () {
-        var result = value === undefined && typeof operation.result === 'string' ? operation.result : null;
-        database.close();
-        resolve(result);
-      };
+      transaction.onabort = function(){database.close();reject(transaction.error)};
+      transaction.oncomplete = function(){database.close();resolve(operation.result)};
     };
   });
 }
-function pwaRegisterSubscription(sub, installationId) {
-  var json = sub.toJSON();
-  var body = { platform: 'webpush', subscription: { endpoint: sub.endpoint, keys: json.keys } };
-  if (installationId) body.installationId = installationId;
-  return fetch(new URL(PWA_SUBSCRIBE_PATH, self.location.origin).href, {
-    method: 'POST',
-    headers: { 'Accept': 'application/json', 'Content-Type': 'application/json' },
-    credentials: 'include',
-    redirect: 'error',
-    body: JSON.stringify(body)
-  }).then(function (response) {
-    if (response.status === 409 && installationId) {
-      return pwaRuntimeSetting(null).then(function () { return pwaRegisterSubscription(sub, null); });
-    }
-    if (!response.ok) throw new Error('Push registration failed with HTTP ' + response.status);
-    return response.json();
-  }).then(function (result) {
-    if (!result || typeof result.installationId !== 'string' || !result.installationId) throw new Error('Push registration returned an invalid installation identity.');
-    return pwaRuntimeSetting(result.installationId);
-  });
+async function currentPush(revision){
+ if(typeof revision!=="string"||!revision||self.Notification.permission!=="granted")return false;
+ var row=JSON.parse(await pwaRuntimeSetting()||"null");
+ return row&&row.state==="active"&&row.revision===revision;
 }
-// The browser rotated our subscription → re-subscribe with the same VAPID key
-// and re-register the fresh endpoint so push keeps flowing.
-self.addEventListener('pushsubscriptionchange', function (event) {
-  event.waitUntil(
-    self.registration.pushManager.subscribe({
-      userVisibleOnly: true,
-      applicationServerKey: pwaB64ToUint8(PWA_VAPID_KEY)
-    }).then(function (sub) {
-      return pwaRuntimeSetting().then(function (installationId) {
-        return pwaRegisterSubscription(sub, installationId);
-      });
-    }).catch(function () {})
-  );
+self.addEventListener("pushsubscriptionchange",function(event){
+ event.waitUntil(self.navigator.locks.request("absolute-push",async function(){
+  var row=JSON.parse(await pwaRuntimeSetting()||"null");
+  if(row&&row.state==="active")await pwaRuntimeSetting(JSON.stringify(Object.assign({},row,{state:"paused"})));
+  (await self.registration.getNotifications()).forEach(function(n){n.close()});
+ }))
 });`;
 
 const offlineBlock = (offline: OfflineConfig): string => {
@@ -270,30 +229,21 @@ self.addEventListener('fetch', function (event) {
 });`;
 };
 
-/** The push service-worker script (a string to serve at e.g. `/sw.js` with a
- *  `Service-Worker-Allowed: /` header). Handles `push` (renders the payload as a
- *  notification) and `notificationclick` (focuses an open tab on the payload's
- *  `url`, or opens it). If the payload carries `actions` + `actionRequests`, the
- *  notification renders buttons and tapping one fires the matching authenticated
- *  request (same-origin, with cookies) instead of opening a tab. Pass `offline`
- *  to also cache an app shell + fallback page, or `resubscribe` to auto-recover
- *  a browser-rotated subscription. The push payload should be JSON:
- *  `{ title, body, url, tag, icon, badge, actions, actionRequests,
- *  quietWhenFocused }`. */
+/** Serve at the application origin. Action routes must verify the current session, revision and exact acceptance before acting. */
 export const pushServiceWorker = (
   options: ServiceWorkerOptions = {},
 ): string => {
   const icon = options.icon ?? "";
   const badge = options.badge ?? options.icon ?? "";
   const offline = options.offline ? offlineBlock(options.offline) : "";
-  const resubscribe = options.resubscribe
-    ? resubscribeBlock(options.resubscribe)
-    : "";
+  const routes = Object.entries(options.actionRoutes ?? {}).map(
+    ([key, url]) => [key, requireRootRelativePath(url)],
+  );
   const sync = options.sync ? syncWorkerBlock : "";
 
   const installBody = options.skipWaiting ? "self.skipWaiting();" : "";
 
-  return `${offline}${resubscribe}${sync}
+  return `${offline}${stateBlock}${sync}
 self.addEventListener('install', function () { ${installBody} });
 self.addEventListener('activate', function (event) {
   event.waitUntil(self.clients.claim());
@@ -305,9 +255,10 @@ self.addEventListener('message', function (event) {
   }
 });
 self.addEventListener('push', function (event) {
-  var data = {};
+  event.waitUntil((async function(){ var data = {};
   try { data = event.data ? event.data.json() : {}; }
   catch (e) { data = { title: 'Notification', body: event.data ? event.data.text() : '' }; }
+  if(!data||!await currentPush(data.revision))return;
   // Reflect an unread count onto the app icon, even when no window is open.
   if (typeof data.badgeCount === 'number' && self.navigator && self.navigator.setAppBadge) {
     if (data.badgeCount > 0) self.navigator.setAppBadge(data.badgeCount);
@@ -318,7 +269,7 @@ self.addEventListener('push', function (event) {
     id: typeof data.id === 'string' && data.id ? data.id : String(Date.now()),
     title: title,
     body: typeof data.body === 'string' ? data.body : '',
-    data: data.data && typeof data.data === 'object' ? data.data : {}
+    data: Object.assign({},data.data,{absolutePushReceipt:data.absolutePushReceipt,revision:data.revision})
   };
   var notifyClients = self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(function (list) {
     list.forEach(function (client) {
@@ -334,7 +285,7 @@ self.addEventListener('push', function (event) {
     data: {
       url: data.url || '/',
       actionLinks: data.actionLinks || {},
-      actionRequests: data.actionRequests || {},
+      revision:data.revision, receipt:data.absolutePushReceipt,
       portable: portable
     }
   });
@@ -360,19 +311,22 @@ self.addEventListener('push', function (event) {
       });
     });
   }
-  event.waitUntil(Promise.all([display, notifyClients]));
+  await Promise.all([display, notifyClients]);})());
 });
 function pwaSameOriginUrl(value, fallback) {
   try {
     var parsed = new URL(value, self.location.origin);
-    return parsed.origin === self.location.origin ? parsed : fallback;
+    return parsed.origin === self.location.origin && !parsed.username && !parsed.password ? parsed : fallback;
   } catch (error) {
     return fallback;
   }
 }
 self.addEventListener('notificationclick', function (event) {
   var d = event.notification.data || {};
-  var reqs = d.actionRequests || {};
+  event.notification.close();
+ event.waitUntil((async function(){
+ if(!await currentPush(d.revision))return;
+ var reqs = new Map(${JSON.stringify(routes)});
   var links = d.actionLinks || {};
   var portable = d.portable || { id: String(Date.now()), data: {} };
   var notifyClients = self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(function (list) {
@@ -383,35 +337,25 @@ self.addEventListener('notificationclick', function (event) {
       });
     });
   });
-  // An action button with a configured request → fire it (same-origin, with
-  // cookies) and dismiss, without opening a tab. The server re-checks the caller.
-  if (event.action && reqs[event.action]) {
-    var r = reqs[event.action];
-    event.notification.close();
-    var requestUrl = pwaSameOriginUrl(r.url, null);
-    event.waitUntil(Promise.all([
-      notifyClients,
-      requestUrl ? fetch(requestUrl.href, {
-        method: r.method || 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify(r.body || {})
-      }).catch(function () {}) : Promise.resolve()
-    ]));
-    return;
+  if(event.action&&reqs.has(event.action)){
+   if(typeof d.receipt!=="string"||!d.receipt)return;
+   var u=pwaSameOriginUrl(reqs.get(event.action),null);
+   if(!u||!await currentPush(d.revision))return;
+   var res=await fetch(u.href,{method:"POST",credentials:"same-origin",redirect:"error",headers:{"Content-Type":"application/json"},body:JSON.stringify({action:event.action,receipt:d.receipt,revision:d.revision})});
+   if(!res.ok)throw Error("Action refused");
+   return notifyClients;
   }
-  event.notification.close();
   var targetUrl = pwaSameOriginUrl((event.action && links[event.action]) || d.url || '/', new URL('/', self.location.origin));
   var target = targetUrl.pathname + targetUrl.search + targetUrl.hash;
-  event.waitUntil(Promise.all([notifyClients,
+  await Promise.all([notifyClients,
     self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(function (list) {
       for (var i = 0; i < list.length; i++) {
         var client = list[i];
         if (client.url.indexOf(target) !== -1 && 'focus' in client) return client.focus();
       }
-      if (self.clients.openWindow) return self.clients.openWindow(target);
+      if (self.clients.openWindow) return self.clients.openWindow(targetUrl.href);
     })
-  ]));
+  ]);})());
 });
 `.trim();
 };
@@ -436,7 +380,18 @@ export const parseWebPushSubscription = (
   if (auth.length === 0 || p256dh.length === 0) return null;
   try {
     const endpoint = new URL(value.endpoint);
-    if (endpoint.protocol !== "https:") return null;
+    if (
+      endpoint.protocol !== "https:" ||
+      endpoint.username ||
+      endpoint.password ||
+      endpoint.hash ||
+      endpoint.href !== value.endpoint ||
+      endpoint.href.length > 8192 ||
+      !/^[A-Za-z0-9_-]{22}$/.test(auth) ||
+      !/^[A-Za-z0-9_-]{87}$/.test(p256dh) ||
+      Buffer.from(p256dh, "base64url")[0] !== 4
+    )
+      return null;
 
     return {
       endpoint: endpoint.toString(),
@@ -455,18 +410,6 @@ export type WebPushAction = {
   icon?: string;
 };
 
-/** Tells the service worker what authenticated request to fire when a given
- *  notification action is tapped — keyed by the action id. The fetch is sent
- *  same-origin with `credentials: 'include'`, so the server re-validates the
- *  caller from the session cookie (a spoofed push can't forge it). */
-export type WebPushActionRequest = {
-  url: string;
-  /** Defaults to "POST". */
-  method?: string;
-  /** JSON-serialized as the request body. */
-  body?: unknown;
-};
-
 export type WebPushPayload = {
   /** Stable receipt identity forwarded to open clients; never a subscription credential. */
   id: string;
@@ -480,9 +423,6 @@ export type WebPushPayload = {
   badge?: string;
   /** Action buttons shown on the notification. */
   actions?: WebPushAction[];
-  /** Per-action request the SW fires on tap (action id → request). When an
-   *  action has a request, the SW fetches it instead of opening `url`. */
-  actionRequests?: Record<string, WebPushActionRequest>;
   /** Per-action application route opened when no authenticated request is configured. */
   actionLinks?: Record<string, string>;
   /** Close the notification as soon as it is shown when a focused, visible
@@ -496,32 +436,13 @@ export type WebPushPayload = {
 };
 
 export type WebPushConfig = {
+  origins: readonly string[];
   publicKey: string;
   privateKey: string;
   /** A `mailto:` or URL identifying the application server to push services. */
   subject: string;
   /** How long a push service may take to answer. Default 10000 ms. */
   timeoutMs?: number;
-};
-
-/** Why a send failed when the push service gave no status: VAPID keys aren't
- *  set, the push service couldn't be reached or didn't answer in time, or the
- *  subscription itself is malformed (one device's problem). */
-export type WebPushFailure =
-  | "not-configured"
-  | "unreachable"
-  | "timeout"
-  | "invalid-subscription";
-
-/** Outcome of one send. `gone` means the push service reported the endpoint
- *  permanently dead (404/410) — drop it from your store. A failure says why:
- *  `status` when the push service answered (401/403 is your VAPID key, 413
- *  the payload, 429 its rate limit), otherwise `failure`. */
-export type WebPushSendResult = {
-  ok: boolean;
-  gone: boolean;
-  status?: number;
-  failure?: WebPushFailure;
 };
 
 /* Longer than a healthy push service answer; a hung send is a failure. */
@@ -534,101 +455,164 @@ const NOT_FOUND = 404;
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null;
 
-/** Create a Web Push sender bound to your VAPID keys. Pass a partial/empty
- *  config (e.g. unset env) and `isConfigured()` returns false and sends no-op —
- *  so push degrades gracefully to your email/in-app fallback. */
+const payloadFor = (message: PushMessage): WebPushPayload => ({
+  actions: message.actions?.map((action) => ({
+    action: action.id,
+    title: action.label,
+  })),
+  actionLinks: Object.fromEntries(
+    (message.actions ?? []).flatMap((action) =>
+      action.deepLink ? [[action.id, action.deepLink]] : [],
+    ),
+  ),
+  ...(message.badge === undefined ? {} : { badgeCount: message.badge }),
+  body: message.body,
+  data: message.data,
+  id: message.idempotencyKey ?? crypto.randomUUID(),
+  title: message.title ?? "Notification",
+  ...(message.deepLink ? { url: message.deepLink } : {}),
+});
+
 export const createWebPush = (config: Partial<WebPushConfig> = {}) => {
-  const configured = Boolean(config.publicKey && config.privateKey);
-  if (configured && config.publicKey && config.privateKey) {
-    webpush.setVapidDetails(
-      config.subject ?? "mailto:admin@example.com",
-      config.publicKey,
-      config.privateKey,
-    );
+  const {
+    subject,
+    publicKey,
+    privateKey,
+    timeoutMs = DEFAULT_TIMEOUT_MS,
+  } = config;
+  const nativeRoute = "webpush:" + publicKey;
+  const origins = new Set(config.origins ?? []);
+  for (const origin of origins) {
+    const url = new URL(origin);
+    if (url.origin !== origin || url.protocol !== "https:")
+      throw Error("Exact HTTPS origin required");
   }
-
-  const send = async (
-    subscription: WebPushSubscription,
-    payload: WebPushPayload,
-  ): Promise<WebPushSendResult> => {
-    if (!configured)
-      return { failure: "not-configured", gone: false, ok: false };
-    let request: ReturnType<typeof webpush.generateRequestDetails>;
-    try {
-      request = webpush.generateRequestDetails(
-        subscription,
-        JSON.stringify(payload),
-      );
-    } catch {
-      // web-push refuses a subscription it can't encrypt for.
-      return { failure: "invalid-subscription", gone: false, ok: false };
-    }
-    let status: number;
-    try {
-      /* Sent with fetch, not web-push's own request: under Bun, node:https
-       * never times out a stalled TLS handshake, and a send must end. */
-      const response = await fetch(request.endpoint, {
-        body: request.body ?? null,
-        headers: Object.fromEntries(
-          Object.entries(request.headers)
-            .filter(([name]) => name.toLowerCase() !== "content-length")
-            .map(([name, value]) => [name, String(value)]),
-        ),
-        method: request.method,
-        redirect: "error",
-        signal: AbortSignal.timeout(config.timeoutMs ?? DEFAULT_TIMEOUT_MS),
-      });
-      status = response.status;
-      await response.body?.cancel();
-    } catch (error) {
-      return {
-        failure:
-          isRecord(error) && error.name === "TimeoutError"
-            ? "timeout"
-            : "unreachable",
-        gone: false,
-        ok: false,
-      };
-    }
-    if (status >= 200 && status < 300) return { gone: false, ok: true };
-
-    return {
-      gone: status === GONE || status === NOT_FOUND,
-      ok: false,
-      status,
-    };
-  };
-
-  /** Fan a payload out to many devices. Returns the endpoints that are gone so
-   *  the caller can prune them in one batch. */
-  const sendMany = async (
-    subscriptions: WebPushSubscription[],
-    payload: WebPushPayload,
-  ): Promise<{
-    gone: string[];
-    failed: Array<{ endpoint: string } & WebPushSendResult>;
-  }> => {
-    if (subscriptions.length === 0) return { failed: [], gone: [] };
-    const results = await Promise.all(
-      subscriptions.map(async (subscription) => ({
-        endpoint: subscription.endpoint,
-        result: await send(subscription, payload),
-      })),
+  const isConfigured = () =>
+    !!(
+      subject &&
+      publicKey &&
+      privateKey &&
+      origins.size &&
+      Number.isSafeInteger(timeoutMs) &&
+      timeoutMs > 0 &&
+      timeoutMs <= 60000
     );
-
-    return {
-      // Everything else that failed, with why: a wrong VAPID key fails every
-      // one of these, and isn't a reason to prune anything.
-      failed: results
-        .filter((entry) => !entry.result.ok && !entry.result.gone)
-        .map((entry) => ({ endpoint: entry.endpoint, ...entry.result })),
-      gone: results
-        .filter((entry) => entry.result.gone)
-        .map((entry) => entry.endpoint),
-    };
-  };
-
-  return { isConfigured: () => configured, send, sendMany };
+  function adapterFor(row: Registration): PushAdapter {
+    if (
+      row.platform !== "webpush" ||
+      row.route !== nativeRoute ||
+      !row.revision ||
+      !row.enabled
+    )
+      throw Error("Verified Web Push installation required");
+    const subscription = parseWebPushSubscription(row.subscription);
+    if (
+      !subscription ||
+      !origins.has(new URL(subscription.endpoint).origin) ||
+      !isConfigured()
+    )
+      throw Error("Web Push route unavailable");
+    const revision = row.revision;
+    return Object.freeze({
+      name: "webpush",
+      nativeRoute,
+      async send(message: PushMessage) {
+        const permit = consumeNativePushPermit(
+          message,
+          "webpush",
+          nativeRoute,
+          subscription,
+        );
+        if (message.to !== subscription.endpoint)
+          throw Error("Web Push destination changed");
+        const payload = {
+          ...payloadFor(message),
+          revision,
+          absolutePushReceipt: permit.key,
+        };
+        try {
+          const request = webpush.generateRequestDetails(
+            subscription,
+            JSON.stringify(payload),
+            {
+              vapidDetails: {
+                subject: subject!,
+                privateKey: privateKey!,
+                publicKey: publicKey!,
+              },
+            },
+          );
+          if (
+            request.endpoint !== subscription.endpoint ||
+            request.method !== "POST" ||
+            !request.body
+          )
+            throw Error();
+          return await permit.dispatch(async () => {
+            const response = await fetch(subscription.endpoint, {
+              method: "POST",
+              body: request.body!,
+              headers: Object.fromEntries(
+                Object.entries(request.headers)
+                  .filter(([key]) => key.toLowerCase() !== "content-length")
+                  .map(([k, v]) => [k, String(v)]),
+              ),
+              redirect: "error",
+              credentials: "omit",
+              signal: AbortSignal.timeout(timeoutMs),
+            });
+            void response.body?.cancel().catch(() => {});
+            const status = response.status;
+            if (response.redirected) throw Error();
+            if (status === GONE || status === NOT_FOUND) return { status };
+            const location = response.headers.get("location");
+            if (
+              status !== 201 ||
+              !location ||
+              location.length > 8192 ||
+              location.includes(",") ||
+              !location.trim()
+            )
+              throw Error();
+            const resource = new URL(location, subscription.endpoint);
+            if (
+              resource.origin !== new URL(subscription.endpoint).origin ||
+              resource.username ||
+              resource.password ||
+              resource.hash ||
+              resource.href === subscription.endpoint
+            )
+              throw Error();
+            return {
+              status,
+              id: createHash("sha256").update(resource.href).digest("hex"),
+            };
+          });
+        } catch {
+          throw Error("Web Push submission requires review");
+        }
+      },
+    });
+  }
+  const managed = (options: {
+    protection: DispatchProtection;
+    store: PushSubscriptionStore;
+  }) =>
+    createPushLifecycle({
+      protection: options.protection,
+      store: options.store,
+      adapterFor,
+      maxAttempts: 1,
+    });
+  return Object.freeze({
+    isConfigured,
+    nativeRoute,
+    adapterFor,
+    managed,
+    send: (
+      options: Parameters<typeof managed>[0],
+      ...args: Parameters<ReturnType<typeof managed>["send"]>
+    ) => managed(options).send(...args),
+  });
 };
-
 export type WebPushSender = ReturnType<typeof createWebPush>;

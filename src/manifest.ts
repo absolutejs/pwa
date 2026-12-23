@@ -50,7 +50,7 @@ export const manifest = defineManifest<PwaConfig, WebPushSender>()({
     accent: "#6366f1",
     category: "growth",
     description:
-      "Framework-agnostic PWA + Web Push primitives: a spec-shaped web app manifest, a push service worker (notifications, action buttons, offline app shell with stale-while-revalidate assets, subscription auto-recovery), a VAPID Web Push sender that flags dead endpoints for pruning, and browser glue for registration, subscription, and install prompts (`@absolutejs/pwa/client`). Storage-agnostic — you decide where subscriptions live.",
+      "Framework-agnostic PWA + Web Push primitives: a spec-shaped web app manifest, a push service worker (notifications, action buttons, offline app shell with stale-while-revalidate assets, foreground subscription recovery), a VAPID Web Push sender that flags dead endpoints for pruning, and browser glue for registration, subscription, and install prompts (`@absolutejs/pwa/client`). Storage-agnostic — you decide where subscriptions live.",
     docsUrl: "https://github.com/absolutejs/pwa",
     name: "@absolutejs/pwa",
     tagline: "Make your site installable and send push notifications.",
@@ -59,7 +59,7 @@ export const manifest = defineManifest<PwaConfig, WebPushSender>()({
     env: [
       {
         description:
-          "VAPID public key for Web Push (generate once with `npx web-push generate-vapid-keys`). Without keys, push no-ops gracefully.",
+          "VAPID public key for Web Push (generate once with `npx web-push generate-vapid-keys`). Missing keys block submission.",
         docsUrl: "https://github.com/web-push-libs/web-push#command-line",
         example: "BNcRd...base64url",
         key: "VAPID_PUBLIC_KEY",
@@ -150,6 +150,9 @@ export const manifest = defineManifest<PwaConfig, WebPushSender>()({
     serviceWorker: Type.Optional(
       Type.Object(
         {
+          actionRoutes: Type.Optional(
+            Type.Record(Type.String(), Type.String()),
+          ),
           badge: Type.Optional(
             Type.String({
               description:
@@ -212,6 +215,7 @@ export const manifest = defineManifest<PwaConfig, WebPushSender>()({
     webPush: Type.Optional(
       Type.Object(
         {
+          origins: Type.Array(Type.String()),
           subject: Type.Optional(
             Type.String({
               description:
@@ -235,11 +239,11 @@ export const manifest = defineManifest<PwaConfig, WebPushSender>()({
         requiredScopes: ["pwa:push:read"],
       },
       description:
-        "Whether Web Push is configured (VAPID keys present). When unconfigured, sends no-op gracefully.",
+        "Whether Web Push is configured (VAPID keys present). Require VAPID keys, subject and exact origins before sending.",
       handler: (_input, push) =>
         push.isConfigured()
           ? "web push is configured (VAPID keys present)"
-          : "web push is NOT configured — set VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY",
+          : "web push is NOT configured — set VAPID keys, subject and origins",
       input: Type.Object({}),
     }),
   },
@@ -265,7 +269,7 @@ export const manifest = defineManifest<PwaConfig, WebPushSender>()({
     },
     {
       description:
-        "The VAPID sender. Fan out with push.sendMany(subscriptions, payload), prune the endpoints it reports gone, and log the ones it reports failed (with status or failure; never prune those).",
+        "Use push.managed({store, protection}) with Dispatch 0.13, verified registration, exact origins and protected acceptance evidence.",
       id: "web-push",
       server: {
         code: "const push = createWebPush({ privateKey: ${env.VAPID_PRIVATE_KEY}, publicKey: ${env.VAPID_PUBLIC_KEY}, ...${settings.webPush} });",

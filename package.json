@@ -1,6 +1,6 @@
 {
   "name": "@absolutejs/pwa",
-  "version": "0.19.0",
+  "version": "0.20.0",
   "description": "Framework-agnostic installability, offline Sync, service workers, and Web Push for AbsoluteJS apps",
   "repository": {
     "type": "git",
@@ -32,7 +32,7 @@
   ],
   "scripts": {
     "generate:sync-worker": "bun run scripts/generateSyncWorker.ts",
-    "build": "bun run generate:sync-worker && rm -rf dist && bun build src/index.ts src/client.ts src/dispatch.ts src/manifest.ts --root ./src --outdir dist --sourcemap --target=bun --external web-push --external @absolutejs/devices --external '@absolutejs/devices/*' --external @absolutejs/sync --external @absolutejs/sync/client && tsc --project tsconfig.build.json && absolute-manifest emit",
+    "build": "bun run generate:sync-worker && rm -rf dist && bun build src/index.ts src/client.ts src/dispatch.ts src/manifest.ts --root ./src --outdir dist --sourcemap --target=bun --external @absolutejs/dispatch --external web-push --external @absolutejs/devices --external '@absolutejs/devices/*' --external @absolutejs/sync --external @absolutejs/sync/client && tsc --project tsconfig.build.json && absolute-manifest emit",
     "typecheck": "tsc --noEmit",
     "test": "bun test",
     "format": "prettier --write \"./**/*.{ts,json,md}\"",
@@ -41,6 +41,7 @@
     "prepublishOnly": "bun run check:package"
   },
   "dependencies": {
+    "@absolutejs/dispatch": "^0.13.0",
     "@absolutejs/devices": ">=0.6.0 <0.8.0",
     "@absolutejs/sync": ">=3.4.6 <5",
     "web-push": "^3.6.7",

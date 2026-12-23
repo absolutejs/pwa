@@ -5,6 +5,39 @@
 		{
 			"changes": [
 				{
+					"kind": "breaking",
+					"migration": {
+						"manual": true,
+						"instruction": "Use sender.managed with Dispatch 0.13, exact service origins, Auth 0.119 and Devices. Replace raw helpers and automatic rotation with foreground verified enrollment and server-approved actions."
+					},
+					"summary": "Protect Web Push acceptance and preserve account ownership through rotation and offline removal.",
+					"symbols": [
+						"createWebPush",
+						"WebPushSender",
+						"WebPushConfig",
+						"WebPushPayload",
+						"WebPushSendResult",
+						"WebPushFailure",
+						"WebPushActionRequest",
+						"PushResubscribeConfig",
+						"ServiceWorkerOptions",
+						"pushServiceWorker",
+						"configurePwaPush",
+						"recoverPushInstallation",
+						"subscribeToPush",
+						"unsubscribeFromPush",
+						"createWebPushDispatchAdapter",
+						"parseWebPushSubscription",
+						"manifest"
+					]
+				}
+			],
+			"date": "2026-12-23",
+			"version": "0.20.0"
+		},
+		{
+			"changes": [
+				{
 					"kind": "fixed",
 					"summary": "Web Push says why a send failed. A send returns the push service's own `status` (401/403 a wrong VAPID key, 413 the payload, 429 rate limiting) or a `failure`: not-configured, unreachable, timeout or invalid-subscription. Before, every failure was `{ ok: false }` and the Dispatch adapter threw a 503, so a wrong key was retried forever as an outage. Pushes now go out through fetch with a deadline (`timeoutMs`, default 10 s): under Bun, web-push's node:https request never timed out a stalled TLS handshake and could hang. `sendMany` also returns `failed` with each reason, and no longer skips sending when unconfigured (each comes back not-configured). The Dispatch adapter passes the status through, or a `dispatchFailure` hint (not-configured, timeout, down, person), keeping 503/504 for older Dispatch.",
 					"symbols": [

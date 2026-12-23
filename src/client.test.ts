@@ -63,6 +63,7 @@ describe("PWA Web Push provisioning", () => {
     const requests: Array<{ body: unknown; method: string; url: string }> = [];
     let unsubscribed = 0;
     const subscription = {
+      options: { applicationServerKey: new Uint8Array([1, 2, 3]).buffer },
       endpoint: "https://push.example/subscription-1",
       toJSON: () => ({
         endpoint: "https://push.example/subscription-1",
@@ -74,6 +75,7 @@ describe("PWA Web Push provisioning", () => {
       },
     } as unknown as PushSubscription;
     const registration = {
+      getNotifications: async () => [],
       pushManager: {
         getSubscription: async () => subscription,
         subscribe: async () => subscription,
@@ -103,7 +105,11 @@ describe("PWA Web Push provisioning", () => {
     });
     Object.defineProperty(globalThis, "navigator", {
       configurable: true,
-      value: { language: "en-US", serviceWorker },
+      value: {
+        language: "en-US",
+        serviceWorker,
+        locks: { request: (_: string, work: () => unknown) => work() },
+      },
     });
     Object.defineProperty(globalThis, "indexedDB", {
       configurable: true,
@@ -135,53 +141,65 @@ describe("PWA Web Push provisioning", () => {
     };
   };
 
-  test("registers through trusted Auth and recovers an account-owned installation", async () => {
-    const browser = installPushBrowser([
+  const prior = JSON.stringify({
+    state: "active",
+    key: "AQID",
+    endpoint: "https://app.example/auth/push",
+    installationId: "old",
+    revision: "v1",
+  });
+  test("conflicts do not transfer subscriptions or retry without a revision", async () => {
+    const b = installPushBrowser([
       Response.json({ code: "installation-ownership" }, { status: 409 }),
-      Response.json({ installationId: "web-installation", registered: true }),
+    ]);
+    try {
+      await pushSetting(prior);
+      await configurePwaPush({ applicationServerKey: "AQID" });
+      await expect(pushNotifications.enable()).rejects.toThrow();
+      await expect(pushNotifications.enable()).rejects.toThrow();
+      expect(b.requests).toHaveLength(1);
+      expect(b.requests[0]?.body).toMatchObject({
+        installationId: "old",
+        expectedRevision: "v1",
+      });
+      expect(b.unsubscribed()).toBe(1);
+    } finally {
+      await pushSetting(null);
+      b.restore();
+    }
+  });
+  test("withdrawal unsubscribes locally and retains pending removal until acknowledged", async () => {
+    const b = installPushBrowser([
+      Response.json({
+        registered: true,
+        installationId: "old",
+        revision: "v2",
+      }),
+      new Response(null, { status: 503 }),
       Response.json({ removed: true }),
     ]);
     try {
-      await pushSetting("prior-installation");
-      expect(await configurePwaPush({ applicationServerKey: "AQID" })).toEqual({
-        configured: true,
-      });
+      await pushSetting(prior);
+      await configurePwaPush({ applicationServerKey: "AQID" });
       await pushNotifications.enable();
-      expect(browser.requests.slice(0, 2)).toEqual([
-        {
-          body: {
-            installationId: "prior-installation",
-            locale: "en-US",
-            platform: "webpush",
-            subscription: {
-              endpoint: "https://push.example/subscription-1",
-              keys: { auth: "auth-key", p256dh: "p256dh-key" },
-            },
-          },
-          method: "POST",
-          url: "https://app.example/auth/push",
-        },
-        expect.objectContaining({
-          body: expect.not.objectContaining({
-            installationId: expect.anything(),
-          }),
-        }),
-      ]);
-      expect(JSON.stringify(browser.requests)).not.toContain('"token"');
-      expect(await pushSetting()).toBe("web-installation");
-
-      await pushNotifications.disable();
-      expect(browser.requests.at(-1)).toMatchObject({
-        body: { installationId: "web-installation" },
-        method: "DELETE",
+      await expect(pushNotifications.disable()).rejects.toThrow();
+      expect(b.unsubscribed()).toBe(1);
+      expect(JSON.parse((await pushSetting())!)).toMatchObject({
+        state: "pending",
+        revision: "v2",
       });
-      expect(browser.unsubscribed()).toBe(1);
+      await expect(pushNotifications.enable()).rejects.toThrow();
+      await pushNotifications.disable();
+      expect(b.requests.at(-1)?.body).toEqual({
+        installationId: "old",
+        expectedRevision: "v2",
+      });
       expect(await pushSetting()).toBeNull();
     } finally {
-      browser.restore();
+      await pushSetting(null);
+      b.restore();
     }
   });
-
   test("forwards credential-free receipt and action events", async () => {
     const browser = installPushBrowser([]);
     const received: unknown[] = [];
