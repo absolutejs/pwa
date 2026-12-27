@@ -5,10 +5,24 @@
 		{
 			"changes": [
 				{
+					"kind": "changed",
+					"summary": "Web Push origins may name every host under one name (https://*.notify.windows.com), for services that number their hosts by region; before, Edge subscriptions could not be allowed. A 201 without a Location header counts as accepted, named by the attempt, instead of needing review.",
+					"symbols": [
+						"createWebPush",
+						"WebPushConfig"
+					]
+				}
+			],
+			"date": "2026-12-27",
+			"version": "0.21.1"
+		},
+		{
+			"changes": [
+				{
 					"kind": "breaking",
 					"migration": {
-						"manual": true,
-						"instruction": "Bind current preferences for each verified Web Push registration before enqueue."
+						"instruction": "Bind current preferences for each verified Web Push registration before enqueue.",
+						"manual": true
 					},
 					"summary": "Require recipient approval and revision checks on standalone Web Push sends.",
 					"symbols": [
@@ -25,8 +39,8 @@
 				{
 					"kind": "breaking",
 					"migration": {
-						"manual": true,
-						"instruction": "Use sender.managed with Dispatch 0.13, exact service origins, Auth 0.119 and Devices. Replace raw helpers and automatic rotation with foreground verified enrollment and server-approved actions."
+						"instruction": "Use sender.managed with Dispatch 0.13, exact service origins, Auth 0.119 and Devices. Replace raw helpers and automatic rotation with foreground verified enrollment and server-approved actions.",
+						"manual": true
 					},
 					"summary": "Protect Web Push acceptance and preserve account ownership through rotation and offline removal.",
 					"symbols": [

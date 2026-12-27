@@ -437,6 +437,8 @@ export type WebPushPayload = {
 };
 
 export type WebPushConfig = {
+  /** Push services that may be called: exact HTTPS origins, or
+   *  `https://*.notify.windows.com` where a service numbers its hosts. */
   origins: readonly string[];
   publicKey: string;
   privateKey: string;
@@ -474,6 +476,39 @@ const payloadFor = (message: PushMessage): WebPushPayload => ({
   ...(message.deepLink ? { url: message.deepLink } : {}),
 });
 
+const WILDCARD = "https://*.";
+/** Exact HTTPS origins, and `https://*.example.org` for hosts under one name. */
+const originMatcher = (origins: readonly string[]) => {
+  const exact = new Set<string>();
+  const suffixes: string[] = [];
+  for (const origin of origins) {
+    const wildcard = origin.startsWith(WILDCARD);
+    const plain = wildcard
+      ? "https://" + origin.slice(WILDCARD.length)
+      : origin;
+    const url = new URL(plain);
+    if (
+      url.origin !== plain ||
+      url.protocol !== "https:" ||
+      plain.includes("*") ||
+      // Two labels at least: never a whole top-level domain.
+      (wildcard &&
+        (url.port !== "" ||
+          !/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(url.hostname) ||
+          /^[\d.]+$/.test(url.hostname)))
+    )
+      throw Error("Exact HTTPS origin required");
+    if (wildcard) suffixes.push("." + url.hostname);
+    else exact.add(origin);
+  }
+
+  return (endpoint: URL) =>
+    exact.has(endpoint.origin) ||
+    (endpoint.protocol === "https:" &&
+      endpoint.port === "" &&
+      suffixes.some((suffix) => endpoint.hostname.endsWith(suffix)));
+};
+
 export const createWebPush = (config: Partial<WebPushConfig> = {}) => {
   const {
     subject,
@@ -482,18 +517,13 @@ export const createWebPush = (config: Partial<WebPushConfig> = {}) => {
     timeoutMs = DEFAULT_TIMEOUT_MS,
   } = config;
   const nativeRoute = "webpush:" + publicKey;
-  const origins = new Set(config.origins ?? []);
-  for (const origin of origins) {
-    const url = new URL(origin);
-    if (url.origin !== origin || url.protocol !== "https:")
-      throw Error("Exact HTTPS origin required");
-  }
+  const acceptsOrigin = originMatcher(config.origins ?? []);
   const isConfigured = () =>
     !!(
       subject &&
       publicKey &&
       privateKey &&
-      origins.size &&
+      config.origins?.length &&
       Number.isSafeInteger(timeoutMs) &&
       timeoutMs > 0 &&
       timeoutMs <= 60000
@@ -509,7 +539,7 @@ export const createWebPush = (config: Partial<WebPushConfig> = {}) => {
     const subscription = parseWebPushSubscription(row.subscription);
     if (
       !subscription ||
-      !origins.has(new URL(subscription.endpoint).origin) ||
+      !acceptsOrigin(new URL(subscription.endpoint)) ||
       !isConfigured()
     )
       throw Error("Web Push route unavailable");
@@ -566,10 +596,18 @@ export const createWebPush = (config: Partial<WebPushConfig> = {}) => {
             const status = response.status;
             if (response.redirected) throw Error();
             if (status === GONE || status === NOT_FOUND) return { status };
+            if (status !== 201) throw Error();
             const location = response.headers.get("location");
+            // Accepted (RFC 8030, 5), by a service that names no message.
+            // The attempt names it instead.
+            if (location === null)
+              return {
+                status,
+                id: createHash("sha256")
+                  .update("webpush-attempt:" + permit.key)
+                  .digest("hex"),
+              };
             if (
-              status !== 201 ||
-              !location ||
               location.length > 8192 ||
               location.includes(",") ||
               !location.trim()
