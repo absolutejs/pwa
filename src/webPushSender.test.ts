@@ -127,10 +127,10 @@ test("live path binds sender, subscription and acceptance to one protected attem
     expect((await send("one")).accepted).toBe(1);
     expect(url).toBe("https://push.invalid/a");
     expect(auth).toContain(keys.publicKey);
-    for (const loc of ["", "https://other.invalid/id"]) {
-      location = loc;
-      expect((await send("bad" + count)).indeterminate).toBe(1);
-    }
+    location = "";
+    expect((await send("unnamed")).accepted).toBe(1);
+    location = "https://other.invalid/id";
+    expect((await send("bad")).indeterminate).toBe(1);
     status = 202;
     expect((await send("202")).indeterminate).toBe(1);
     expect(store.inspect()[0]?.enabled).toBe(true);

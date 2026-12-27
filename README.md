@@ -50,24 +50,32 @@ const sender = createWebPush({
   publicKey: process.env.VAPID_PUBLIC_KEY,
   privateKey: process.env.VAPID_PRIVATE_KEY,
 });
-const registrar = sender.managed({store, protection});
-const report = await sender.send({store, protection}, {tenant, userId}, {
-  body: "Ready", idempotencyKey: "new:notice-123",
-});
+const registrar = sender.managed({ store, protection });
+const report = await sender.send(
+  { store, protection },
+  { tenant, userId },
+  {
+    body: "Ready",
+    idempotencyKey: "new:notice-123",
+  },
+);
 ```
 
 ## 0.20 migration
 
 Upgrade Dispatch to 0.13 and Auth to 0.119 together. Stop old writers and workers, inventory and remove legacy registrations after review, and require fresh enrollment. Configure the actual exact HTTPS push origins. Each sender uses its own VAPID pair. Return sender.nativeRoute for Web Push from Auth's server-owned route callback. Configure Dispatch's protected store, durable grants, live authorization, protected capture, registration and removal verification. Check device proof and subscription ownership independently. Standalone send and the Dispatch adapter require the same guarded lifecycle. Replace sendMany with a scoped target. The adapter accepts only its frozen subscription and a single-use Dispatch permit.
 
-A 201 with a same-origin Location records acceptance. Review other outcomes except verified 404 and 410, which conditionally retire the exact revision. Recover saved rejection evidence through recoverNativePush. Track delivery independently with verified device acknowledgements using absolutePushReceipt in the notification data.
+A 201 records acceptance, named by its same-origin Location or, when the service sends none, by the attempt. A Location on another origin needs review. An origin may be `https://*.notify.windows.com` where a service numbers its hosts. Review other outcomes except verified 404 and 410, which conditionally retire the exact revision. Recover saved rejection evidence through recoverNativePush. Track delivery independently with verified device acknowledgements using absolutePushReceipt in the notification data.
 
 Serve the new worker before enrolling clients. Configure actionRoutes on pushServiceWorker with root-relative POST routes. A route must check the current authenticated principal, request origin, exact receipt, active revision and allowed action, then atomically claim it before acting. Payloads cannot choose the request URL, method or body. Require a fresh decision for each click.
 
 ## Client
 
 ```ts
-import { configurePwaPush, registerServiceWorker } from "@absolutejs/pwa/client";
+import {
+  configurePwaPush,
+  registerServiceWorker,
+} from "@absolutejs/pwa/client";
 import { pushNotifications } from "@absolutejs/devices";
 
 await registerServiceWorker("/sw.js");
