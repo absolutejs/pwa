@@ -476,6 +476,30 @@ const payloadFor = (message: PushMessage): WebPushPayload => ({
   ...(message.deepLink ? { url: message.deepLink } : {}),
 });
 
+const TIMED_OUT = 408;
+const IN_CONFLICT = 409;
+const BAD_REQUEST = 400;
+const SERVER_ERROR = 500;
+/** A 4xx names a request the service did not take. 408 and 409 can follow one
+ *  it did, and anything else says nothing either way. */
+const isRefusal = (status: number) =>
+  status >= BAD_REQUEST &&
+  status < SERVER_ERROR &&
+  status !== TIMED_OUT &&
+  status !== IN_CONFLICT;
+
+/** The push service said no to this message, so it was not sent. The browser
+ *  stays registered. A ledger that sees this error knows the attempt had no
+ *  effect; every other failure is still unclear. */
+export class WebPushRefusedError extends Error {
+  readonly status: number;
+  constructor(status: number) {
+    super(`The push service refused the message with HTTP ${status}`);
+    this.name = "WebPushRefusedError";
+    this.status = status;
+  }
+}
+
 const WILDCARD = "https://*.";
 /** Exact HTTPS origins, and `https://*.example.org` for hosts under one name. */
 const originMatcher = (origins: readonly string[]) => {
@@ -596,6 +620,7 @@ export const createWebPush = (config: Partial<WebPushConfig> = {}) => {
             const status = response.status;
             if (response.redirected) throw Error();
             if (status === GONE || status === NOT_FOUND) return { status };
+            if (isRefusal(status)) throw new WebPushRefusedError(status);
             if (status !== 201) throw Error();
             const location = response.headers.get("location");
             // Accepted (RFC 8030, 5), by a service that names no message.
@@ -627,7 +652,8 @@ export const createWebPush = (config: Partial<WebPushConfig> = {}) => {
               id: createHash("sha256").update(resource.href).digest("hex"),
             };
           });
-        } catch {
+        } catch (error) {
+          if (error instanceof WebPushRefusedError) throw error;
           throw Error("Web Push submission requires review");
         }
       },

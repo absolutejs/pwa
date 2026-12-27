@@ -5,6 +5,20 @@
 		{
 			"changes": [
 				{
+					"kind": "added",
+					"summary": "A push service that clearly refuses a message (a 4xx other than 404, 408, 409 and 410) now fails the attempt with WebPushRefusedError and its status. The Dispatch ledger sees it, so a host can settle that attempt as having had no effect instead of holding it for review. The browser stays registered.",
+					"symbols": [
+						"WebPushRefusedError",
+						"createWebPush"
+					]
+				}
+			],
+			"date": "2026-12-27",
+			"version": "0.21.2"
+		},
+		{
+			"changes": [
+				{
 					"kind": "changed",
 					"summary": "Web Push origins may name every host under one name (https://*.notify.windows.com), for services that number their hosts by region; before, Edge subscriptions could not be allowed. A 201 without a Location header counts as accepted, named by the attempt, instead of needing review.",
 					"symbols": [

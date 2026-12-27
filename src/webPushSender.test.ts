@@ -6,7 +6,7 @@ import {
 import { createWebPushDispatchAdapter } from "./dispatch";
 import { createECDH, randomBytes } from "node:crypto";
 import webpush from "web-push";
-import { createWebPush } from "./index";
+import { createWebPush, WebPushRefusedError } from "./index";
 
 const keys = webpush.generateVAPIDKeys();
 const configured = (timeoutMs?: number) =>
@@ -54,12 +54,20 @@ test("live path binds sender, subscription and acceptance to one protected attem
     { preconnect: orig.preconnect },
   ) as typeof fetch;
   const store = memoryPushSubscriptionStore(),
+    seen: unknown[] = [],
     saved = new Map();
   const protection: DispatchProtection = {
     tenant: "tenant",
     account: "account",
     cutover: "v1",
-    ledger: { durable: true, execute: (_, run) => run("fixture") },
+    ledger: {
+      durable: true,
+      execute: (_, run) =>
+        run("fixture").catch((error: unknown) => {
+          seen.push(error);
+          throw error;
+        }),
+    },
     authorize: async () => true,
     approve: async (ctx) => ({
       ...ctx,
@@ -133,11 +141,24 @@ test("live path binds sender, subscription and acceptance to one protected attem
     expect((await send("bad")).indeterminate).toBe(1);
     status = 202;
     expect((await send("202")).indeterminate).toBe(1);
+    const lastSeen = () => seen.at(-1);
+    expect(lastSeen()).not.toBeInstanceOf(WebPushRefusedError);
+    for (const unclear of [408, 409, 500, 503]) {
+      status = unclear;
+      expect((await send(String(unclear))).indeterminate).toBe(1);
+      expect(lastSeen()).not.toBeInstanceOf(WebPushRefusedError);
+    }
+    for (const refused of [400, 403, 413, 429]) {
+      status = refused;
+      expect((await send(String(refused))).indeterminate).toBe(1);
+      expect(lastSeen()).toBeInstanceOf(WebPushRefusedError);
+      expect(lastSeen()).toMatchObject({ status: refused });
+    }
     expect(store.inspect()[0]?.enabled).toBe(true);
     status = 410;
     await send("gone");
     expect(store.inspect()[0]?.enabled).toBe(false);
-    expect(count).toBe(5);
+    expect(count).toBe(13);
   } finally {
     globalThis.fetch = orig;
   }
