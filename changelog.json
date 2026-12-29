@@ -6,6 +6,16 @@
 			"changes": [
 				{
 					"kind": "added",
+					"summary": "Ship offline pwa diagnostics through the ./diagnostics export for Doctor 0.147.0 and later."
+				}
+			],
+			"date": "2026-12-29",
+			"version": "0.21.3"
+		},
+		{
+			"changes": [
+				{
+					"kind": "added",
 					"summary": "A push service that clearly refuses a message (a 4xx other than 404, 408, 409 and 410) now fails the attempt with WebPushRefusedError and its status. The Dispatch ledger sees it, so a host can settle that attempt as having had no effect instead of holding it for review. The browser stays registered.",
 					"symbols": [
 						"WebPushRefusedError",
