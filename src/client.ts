@@ -1024,6 +1024,7 @@ export const initInstallPrompt = (options: InstallPromptOptions = {}) => {
     notifyInstallable(true);
   });
   window.addEventListener("appinstalled", () => {
+    if (!deferredPrompt) return;
     deferredPrompt = null;
     notifyInstallable(false);
   });
@@ -1044,12 +1045,14 @@ export const onInstallable = (listener: (installable: boolean) => void) => {
  *  true if the user accepted. No-ops to false when no prompt is pending. */
 export const promptInstall = async (): Promise<boolean> => {
   if (!deferredPrompt) return false;
-  await deferredPrompt.prompt();
-  const choice = await deferredPrompt.userChoice;
+  // Consume this one-shot event before yielding. Installation or another
+  // prompt can arrive while the browser is waiting for the user's choice.
+  const prompt = deferredPrompt;
   deferredPrompt = null;
   notifyInstallable(false);
 
-  return choice.outcome === "accepted";
+  await prompt.prompt();
+  return (await prompt.userChoice).outcome === "accepted";
 };
 
 // ── App icon badge ────────────────────────────────────────────────────────────
