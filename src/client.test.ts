@@ -1094,3 +1094,58 @@ describe("automatic updates at a safe moment", () => {
     }
   });
 });
+
+describe("deferred installation lifecycle", () => {
+  for (const scenario of [
+    "concurrent",
+    "installed",
+    "replacement",
+    "failure",
+  ]) {
+    test("prompt ownership during " + scenario, async () => {
+      const previous = Object.getOwnPropertyDescriptor(globalThis, "window");
+      const win = new EventTarget();
+      Object.defineProperty(globalThis, "window", {
+        configurable: true,
+        value: win,
+      });
+      try {
+        const client = (await import(
+          `./client.ts?prompt-${scenario}`
+        )) as typeof import("./client");
+        client.initInstallPrompt();
+        let calls = 0;
+        const signal = (outcome: string) =>
+          win.dispatchEvent(
+            Object.assign(new Event("beforeinstallprompt"), {
+              prompt: async () => {
+                calls++;
+                if (scenario === "failure") throw new Error("cancelled");
+              },
+              userChoice: Promise.resolve({ outcome }),
+            }),
+          );
+        signal("accepted");
+        const first = client.promptInstall();
+        if (scenario === "failure") {
+          await expect(first).rejects.toThrow("cancelled");
+          expect(client.canInstall()).toBe(false);
+          return;
+        }
+        if (scenario === "concurrent")
+          expect(await client.promptInstall()).toBe(false);
+        if (scenario === "installed")
+          win.dispatchEvent(new Event("appinstalled"));
+        if (scenario === "replacement") signal("dismissed");
+        expect(await first).toBe(true);
+        expect(calls).toBe(1);
+        expect(client.canInstall()).toBe(scenario === "replacement");
+        if (scenario === "replacement")
+          expect(await client.promptInstall()).toBe(false);
+      } finally {
+        if (previous) Object.defineProperty(globalThis, "window", previous);
+        else Reflect.deleteProperty(globalThis, "window");
+      }
+    });
+  }
+});
